@@ -27,6 +27,15 @@ const ESP32_C6_LP_WDT_SWD_CONFIG_REG = ESP32_C6_LP_WDT_BASE + 0x1c;
 const ESP32_C6_LP_WDT_SWD_WPROTECT_REG = ESP32_C6_LP_WDT_BASE + 0x20;
 const ESP32_C6_WDT_FEED = 0x80000000;
 const ESP32_C6_SWD_AUTO_FEED_EN = 1 << 18;
+// A chip can still be in the ROM's download mode after FLASH_END, so a session ends as the
+// enody CLI's does, with espflash's reset_after_flash.
+const RESET_AFTER_FLASH_DELAY = 100;
+
+function sleep(milliseconds) {
+  return new Promise((resolve) => {
+    setTimeout(resolve, milliseconds);
+  });
+}
 
 function nowMs() {
   return typeof performance !== 'undefined' && typeof performance.now === 'function'
@@ -720,25 +729,43 @@ export class ESPFlasher {
     if (this.secureDownloadMode) {
       if (this._flashFinishRequested) {
         this.log('rom:reboot:skipped-sdm-flash-finish-already-requested');
-        return;
+      } else {
+        await this._finishFlashSession(this.loader.DEFAULT_TIMEOUT ?? 3000, signal);
       }
-
-      await this._finishFlashSession(this.loader.DEFAULT_TIMEOUT ?? 3000, signal);
-      return;
+    } else {
+      try {
+        await this._withAbortRace(this.loader.softReset(false), signal, 'rom-reboot');
+      } catch (error) {
+        if (signal?.aborted) {
+          throw abortError(signal);
+        }
+        if (isSerialDisconnectError(error)) {
+          throw new SerialPortLostError(`Serial port lost during firmware reboot: ${error.message}`, { cause: error });
+        }
+        throw error;
+      }
     }
 
+    await this._resetAfterFlash();
+    this.log('rom:reboot:complete');
+  }
+
+  async _resetAfterFlash() {
+    this.log('rom:reset-after-flash:start');
     try {
-      await this._withAbortRace(this.loader.softReset(false), signal, 'rom-reboot');
-      this.log('rom:reboot:complete');
+      await sleep(RESET_AFTER_FLASH_DELAY);
+      await this.transport.setDTR(false);
+      await sleep(RESET_AFTER_FLASH_DELAY);
+      await this.transport.setRTS(true);
+      await sleep(RESET_AFTER_FLASH_DELAY);
+      await this.transport.setRTS(false);
     } catch (error) {
-      if (signal?.aborted) {
-        throw abortError(signal);
-      }
       if (isSerialDisconnectError(error)) {
-        throw new SerialPortLostError(`Serial port lost during firmware reboot: ${error.message}`, { cause: error });
+        throw new SerialPortLostError(`Serial port lost during reset after flash: ${error.message}`, { cause: error });
       }
       throw error;
     }
+    this.log('rom:reset-after-flash:complete');
   }
 
   async disconnect() {

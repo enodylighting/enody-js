@@ -120,6 +120,15 @@ function createFakeSerial(initialPorts = []) {
       this.device = port;
       this.tracing = tracing;
       this.disconnects = 0;
+      this.lines = [];
+    }
+
+    async setDTR(state) {
+      this.lines.push(`D${Number(state)}`);
+    }
+
+    async setRTS(state) {
+      this.lines.push(`R${Number(state)}`);
     }
 
     setDeviceLostCallback(callback) {
@@ -246,6 +255,14 @@ function createFakeSerial(initialPorts = []) {
   assert(resumeFlashBegin[2] === 0x21000, 'Adapter resumes FLASH_BEGIN on a 4KB sector boundary');
   assert(resumeTracker.isComplete(), 'Adapter completes the tracker after sector-aligned resume rewrite');
   assert(logs.some((line) => line.startsWith('rom:flash-payload:resume-rollback')), 'Adapter logs sector rollback before resumed FLASH_BEGIN');
+
+  const flashFinishesBeforeReboot = loader.calls.filter((call) => call[0] === 'flashFinish').length;
+  await flasher.reboot();
+  assert(
+    loader.calls.filter((call) => call[0] === 'flashFinish').length === flashFinishesBeforeReboot,
+    'SDM reboot sends no second FLASH_END',
+  );
+  assert(flasher.transport.lines.join(' ') === 'D0 R1 R0', 'Reboot resets the chip with RTS while DTR is low, as the CLI does after writing');
 }
 
 // --- esptool-js parses ESP32-C6 GET_SECURITY_INFO data before ROM status bytes ---
