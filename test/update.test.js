@@ -374,6 +374,25 @@ function flashed(sessions) {
   assert(api.requests.every(({ url }) => url.startsWith('https://api.enody.lighting/')), 'The default target never asks the Space manifests');
 }
 
+// --- A recovery reboot closes the runtime and reboots through the target's flasher ---
+{
+  const runtime = fakeRuntime(async () => fakeHost('0.3.0'));
+  const { target, sessions } = updateTarget('0.3.0', {}, { runtime });
+  await target.rebootDevice({ refreshIntervalMs: 0 });
+  assert(runtime.closed, 'A recovery reboot closes the runtime connection first');
+  const calls = sessions.map((session) => session.calls.join(','));
+  assert(calls.join(' | ') === 'connect,reboot,disconnect', `A recovery reboot connects, reboots and disconnects the target's flasher (${calls.join(' | ')})`);
+
+  const aborted = new AbortController();
+  aborted.abort();
+  await assertRejects(
+    target.rebootDevice({ signal: aborted.signal }),
+    (error) => error.name === 'AbortError',
+    'An aborted recovery reboot fails as aborted',
+  );
+  assert(sessions.length === 1, 'An aborted recovery reboot opens no flasher');
+}
+
 // --- Refusals leave the host as it is ---
 {
   const offer = standInOffer();

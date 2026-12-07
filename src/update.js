@@ -959,30 +959,6 @@ export class UpdateTarget {
     }
   }
 
-  async rebootDevice(options = {}) {
-    if (!this.port) {
-      throw new Error('No serial port is associated with this update target');
-    }
-
-    if (this.runtime?.isConnected()) {
-      options.onLog?.('Closing runtime connection before recovery reboot...');
-      await this.runtime.disconnect();
-      options.onLog?.('Runtime connection closed.');
-    }
-
-    const flasher = new ESPFlasher(this.port, {
-      log: options.onLog,
-    });
-
-    try {
-      options.onLog?.('Connecting to ROM bootloader for recovery reboot...');
-      await flasher.connect(options.baudrate);
-      await flasher.reboot();
-    } finally {
-      await flasher.disconnect();
-    }
-  }
-
   /**
    * Writes the offered `version`'s `recover` install and waits for the host to
    * come back running it. A host below 0.3.0 asked for a later version takes
