@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { Version } from '../src/message.js';
-import { DEFAULT_FIRMWARE_API_URL, UpdateTarget } from '../src/update.js';
+import { DEFAULT_FIRMWARE_API_URL, FirmwareApiError, NOT_FOUND_PROBLEM, UpdateTarget } from '../src/update.js';
 
 let passed = 0;
 let failed = 0;
@@ -194,7 +194,10 @@ function standIn(routes, base = API) {
     const path = url.startsWith(base) ? url.slice(base.length) : null;
     const body = path === null ? undefined : routes[path];
     if (body === undefined) {
-      return new Response('{"type":"https://api.enody.lighting/problems/not-found","title":"Not found","status":404}', { status: 404 });
+      return new Response('{"type":"https://api.enody.lighting/problems/not-found","title":"Not found","status":404}', {
+        status: 404,
+        headers: { 'Content-Type': 'application/problem+json' },
+      });
     }
     if (body instanceof Response) {
       return body;
@@ -376,8 +379,8 @@ function flashed(sessions) {
   const offer = standInOffer();
   const cases = [
     ['an unknown host', {}, '0.3.1', `Failed to fetch ${API}${OFFER_PATH}: 404`],
-    ['a rate limit', { [OFFER_PATH]: new Response('', { status: 429, headers: { 'Retry-After': '60' } }) }, '0.3.1', `Failed to fetch ${API}${OFFER_PATH}: 429`],
-    ['an origin that could not answer', { [OFFER_PATH]: new Response('', { status: 503, headers: { 'Retry-After': '5' } }) }, '0.3.1', `Failed to fetch ${API}${OFFER_PATH}: 503`],
+    ['a rate limit', { [OFFER_PATH]: new Response('', { status: 429, headers: { 'Retry-After': '60' } }) }, '0.3.1', `Failed to fetch ${API}${OFFER_PATH}: 429, retry in 60 s`],
+    ['an origin that could not answer', { [OFFER_PATH]: new Response('', { status: 503, headers: { 'Retry-After': '5' } }) }, '0.3.1', `Failed to fetch ${API}${OFFER_PATH}: 503, retry in 5 s`],
     ['an answer that is not JSON', { [OFFER_PATH]: '<html>' }, '0.3.1', `Failed to read the firmware offered at ${OFFER_PATH}`],
     ['an empty offer', { [OFFER_PATH]: { versions: [] } }, '0.3.1', 'Version 0.3.1 not found'],
     ['a version not offered', { [OFFER_PATH]: offer }, '0.3.2', 'Version 0.3.2 not found'],
@@ -406,6 +409,37 @@ function flashed(sessions) {
     'The update refuses an API it cannot reach',
   );
   assert(unreachable.sessions.length === 0, 'Nothing is written when the API cannot be reached');
+}
+
+// --- A refusal names its problem type and how long to wait ---
+{
+  const answers = [
+    ['an unknown host', undefined, 404, NOT_FOUND_PROBLEM, null],
+    ['a rate limit', new Response('', { status: 429, headers: { 'Retry-After': '60' } }), 429, null, 60],
+    ['an origin that could not answer', new Response('', { status: 503, headers: { 'Retry-After': '5' } }), 503, null, 5],
+    ['a problem with a charset', new Response('{"type":"https://api.enody.lighting/problems/other"}', {
+      status: 404,
+      headers: { 'Content-Type': 'Application/Problem+JSON; charset=utf-8' },
+    }), 404, 'https://api.enody.lighting/problems/other', null],
+    ['a page from the edge', new Response('{"type":"page"}', { status: 404, headers: { 'Content-Type': 'text/html' } }), 404, null, null],
+    ['a problem without a type', new Response('{"title":"Not found"}', {
+      status: 404,
+      headers: { 'Content-Type': 'application/problem+json' },
+    }), 404, null, null],
+    ['a wait given as a date', new Response('', { status: 503, headers: { 'Retry-After': 'Wed, 21 Oct 2026 07:28:00 GMT' } }), 503, null, null],
+  ];
+
+  for (const [name, answer, status, problemType, retryAfter] of answers) {
+    const { target } = updateTarget('0.3.0', answer === undefined ? {} : { [OFFER_PATH]: answer });
+    await assertRejects(
+      target.firmwareVersions(),
+      (error) => error instanceof FirmwareApiError
+        && error.status === status
+        && error.problemType === problemType
+        && error.retryAfter === retryAfter,
+      `The answer to ${name} reads as ${status}, problem ${problemType}, retry after ${retryAfter}`,
+    );
+  }
 }
 
 // --- Versions a host cannot report are not listed ---

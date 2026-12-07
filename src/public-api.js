@@ -103,6 +103,8 @@ export {
 } from './optimize.js';
 export {
   DEFAULT_FIRMWARE_API_URL,
+  FirmwareApiError,
+  NOT_FOUND_PROBLEM,
   UpdateTarget,
 } from './update.js';
 export { ESPFlasher } from './esp-flasher.js';

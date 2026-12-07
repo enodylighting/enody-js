@@ -31,6 +31,41 @@ export const DEFAULT_FIRMWARE_API_URL = 'https://api.enody.lighting';
 const UPDATE_VERIFY_TIMEOUT = 30000;
 const UPDATE_VERIFY_DELAY = 3000;
 const VERSION_PART = /^\+?[0-9]+$/;
+const WHOLE_SECONDS = /^[0-9]+$/;
+
+/** The problem `type` of every refusal the firmware API answers, whatever the reason. */
+export const NOT_FOUND_PROBLEM = 'https://api.enody.lighting/problems/not-found';
+
+/**
+ * The firmware API answered other than 200. `problemType` is the `type` of
+ * the refusal's `application/problem+json` body, and `retryAfter` the whole
+ * seconds a rate limit or an outage asks a client to wait; each is null when
+ * the answer did not say.
+ */
+export class FirmwareApiError extends Error {
+  constructor(url, status, problemType, retryAfter) {
+    const wait = retryAfter === null ? '' : `, retry in ${retryAfter} s`;
+    super(`Failed to fetch ${url}: ${status}${wait}`);
+    this.name = 'FirmwareApiError';
+    this.status = status;
+    this.problemType = problemType;
+    this.retryAfter = retryAfter;
+  }
+}
+
+async function readProblemType(response) {
+  const mediaType = response.headers.get('Content-Type')?.split(';', 1)[0].trim().toLowerCase();
+  if (mediaType !== 'application/problem+json') {
+    return null;
+  }
+  const problem = await response.json().catch(() => null);
+  return typeof problem?.type === 'string' ? problem.type : null;
+}
+
+function readRetryAfter(response) {
+  const value = response.headers.get('Retry-After')?.trim() ?? '';
+  return WHOLE_SECONDS.test(value) ? Number(value) : null;
+}
 
 function parseFirmwareVersion(text) {
   const parts = String(text).split('.');
@@ -541,7 +576,7 @@ export class UpdateTarget {
     }
 
     if (response.status !== 200) {
-      throw new Error(`Failed to fetch ${url}: ${response.status}`);
+      throw new FirmwareApiError(url, response.status, await readProblemType(response), readRetryAfter(response));
     }
     return response;
   }

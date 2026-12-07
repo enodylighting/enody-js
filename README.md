@@ -250,6 +250,8 @@ The updater reads the versions `https://api.enody.lighting` offers each host and
 
 Firmware older than 0.3.0 keeps its settings in a layout only 0.3.0 migrates. A host below 0.3.0 asked for a later version takes 0.3.0 first and must come back running it before the version asked for is written; both are downloaded and checked before either is written. `updatePlan(version)` lists the versions `updateDevice(version)` writes, in order, and `onProgress(index, written, total)` counts their regions in that order.
 
+When the API answers other than 200, the call fails with `FirmwareApiError`. Its `status` is the HTTP status, `problemType` the `type` of a refusal (`NOT_FOUND_PROBLEM` for every refusal today, such as a host the API does not know), and `retryAfter` the whole seconds a rate limit (429) or an outage (503) asks you to wait. Branch on `problemType`, never on the message.
+
 To use a stand-in for the API, such as a local proxy:
 
 ```js
@@ -276,7 +278,7 @@ Key exports:
 - `CONFIGURATION_PRESETS_KEY`
 - `sampleFixture`, `sampleSource`, `sampleEmitter`
 - `SpectralOptimizer`, `GPUCompute`, `computeChromaticity`, `computeSSI`
-- `UpdateTarget`, `ESPFlasher`
+- `UpdateTarget`, `FirmwareApiError`, `NOT_FOUND_PROBLEM`, `ESPFlasher`
 
 ## Development
 
