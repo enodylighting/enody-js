@@ -674,8 +674,11 @@ export class Fixture {
   }
 
   async tensor() {
-    const sources = await this.sources();
-    return Promise.all(sources.map((source) => source.tensor()));
+    const tensors = [];
+    for (const source of await this.sources()) {
+      tensors.push(await source.tensor());
+    }
+    return tensors;
   }
 
   /** Display a configuration at a target flux; returns the `{ configuration, flux }` shown. */
@@ -794,8 +797,11 @@ export class Source {
   }
 
   async tensor() {
-    const emitters = await this.emitters();
-    return Promise.all(emitters.map((emitter) => emitter.tensor()));
+    const tensors = [];
+    for (const emitter of await this.emitters()) {
+      tensors.push(await emitter.tensor());
+    }
+    return tensors;
   }
 
   /** Display a configuration at a target flux; returns the `{ configuration, flux }` shown. */

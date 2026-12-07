@@ -547,6 +547,38 @@ function spectralMeasurementsFromJson(spectralDataJson) {
   );
 }
 
+// --- Tensors keep one command in flight ---
+{
+  let inFlight = 0;
+  let mostInFlight = 0;
+  const transport = {
+    async sendCommand(commandBytes) {
+      inFlight++;
+      mostInFlight = Math.max(mostInFlight, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      inFlight--;
+      if (startsWith(commandBytes, [6, 2, 0])) {
+        return response(['emitter', 'spectralData', 'info'], {
+          info: { identifier: uuidV4(), domain: { start: 380, end: 381 }, sampleCount: 2 },
+        });
+      }
+      if (startsWith(commandBytes, [6, 2, 2])) {
+        return response(['emitter', 'spectralData', 'sampleBatch'], {
+          samples: [{ wavelength: 380, measurement: 0 }, { wavelength: 381, measurement: 1 }],
+        });
+      }
+      throw new Error(`Unexpected command ${Array.from(commandBytes).join(',')}`);
+    },
+  };
+  const emitter = () => new Emitter({ transport, info: { identifier: uuidV4() } });
+  const source = () => new Source({ transport, info: { identifier: uuidV4() }, emitters: [emitter(), emitter()] });
+  const fixture = new Fixture({ transport, info: { identifier: uuidV4() }, sources: [source(), source()] });
+
+  const tensors = await fixture.tensor();
+  assert(tensors.length === 2 && tensors.every((emitters) => emitters.length === 2), 'Fixture.tensor returns a tensor per source and emitter');
+  assert(mostInFlight === 1, `Fixture.tensor keeps one command in flight (${mostInFlight})`);
+}
+
 // --- Transport clears RTS before DTR on macOS only ---
 {
   function signalPort(calls) {
