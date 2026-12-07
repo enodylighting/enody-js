@@ -47,6 +47,19 @@ export class PostcardEncoder {
     return this.varint(v);
   }
 
+  u64(value) {
+    if (!Number.isSafeInteger(value) || value < 0) {
+      throw new RangeError(`u64 value out of range: ${value}`);
+    }
+    let remaining = value;
+    while (remaining > 0x7f) {
+      this.buf.push((remaining % 0x80) | 0x80);
+      remaining = Math.floor(remaining / 0x80);
+    }
+    this.buf.push(remaining);
+    return this;
+  }
+
   varint(value) {
     value = value >>> 0; // ensure unsigned 32-bit
     while (value > 0x7f) {
@@ -127,6 +140,19 @@ export class PostcardDecoder {
 
   u32() {
     return this.varint();
+  }
+
+  // Exact up to Number.MAX_SAFE_INTEGER.
+  u64() {
+    let value = 0;
+    let scale = 1;
+    while (true) {
+      const byte = this.data[this.pos++];
+      value += (byte & 0x7f) * scale;
+      if ((byte & 0x80) === 0) break;
+      scale *= 0x80;
+    }
+    return value;
   }
 
   varint() {
