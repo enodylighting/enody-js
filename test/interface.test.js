@@ -11,8 +11,10 @@ import {
   EnodyTransport,
   Fixture,
   Host,
+  Flux,
   Network,
   NetworkCredentials,
+  NetworkInterface,
   Runtime,
   SENSOR_DATA_STREAMS_KEY,
   SensorStream,
@@ -30,7 +32,6 @@ import { NodeSerialPortAdapter } from '../src/node/serial-provider.js';
 import { Transport, UsbJtagSerialReset } from 'esptool-js/bundle.js';
 import {
   EventType,
-  HostEvt,
   decodeConfigurationList,
   decodeNetwork,
   decodeNetworkCredentials,
@@ -40,7 +41,11 @@ import {
   encodeSensorStreams,
 } from '../src/message.js';
 import { frameBytes } from '../src/framing.js';
-import { PostcardDecoder, PostcardEncoder, uuidFromString, uuidV4 } from '../src/postcard.js';
+import { PostcardDecoder, PostcardEncoder, uuidFromString, uuidToString, uuidV4 } from '../src/postcard.js';
+
+const HOST_EVENT_NETWORK = 2;
+const NETWORK_EVENT_SCAN_START = 1;
+const NETWORK_EVENT_SCAN_COMPLETE = 2;
 
 let passed = 0;
 let failed = 0;
@@ -87,17 +92,30 @@ function assertConfigurationListEq(actual, expected, message) {
   assert(equal, message);
 }
 
-function hostEventFrame(context, hostEventVariant, encodePayload) {
+function hostEventFrame(context, hostEventVariants, encodePayload) {
   const enc = new PostcardEncoder();
   enc.enumVariant(1); // Message::Event
   enc.uuid(uuidV4());
   enc.option(context, (encoder, uuid) => encoder.uuid(uuid));
   enc.option(null, () => {});
   enc.enumVariant(EventType.Host);
-  enc.enumVariant(hostEventVariant);
+  for (const variant of hostEventVariants) enc.enumVariant(variant);
   encodePayload?.(enc);
   return frameBytes(enc.result());
 }
+
+// A decoded response whose event is `types` deep (`'runtime', 'setting', 'get'`), holding `payload`.
+function response(types, payload = {}, resource = null) {
+  let event = { type: types[types.length - 1], ...payload };
+  for (let index = types.length - 2; index >= 0; index -= 1) {
+    event = { type: types[index], event };
+  }
+  return { type: 'event', identifier: uuidV4(), context: null, resource, event };
+}
+
+const startsWith = (bytes, prefix) => prefix.every((byte, index) => bytes[index] === byte);
+
+const HOST_INFO = { identifier: uuidFromString('12345678-1234-1234-1234-123456789abc'), version: new Version(0, 3, 0) };
 
 const fixtureJson = sampleFixtureJson();
 
@@ -142,26 +160,16 @@ function spectralMeasurementsFromJson(spectralDataJson) {
     info: { identifier: 'source-id' },
     transport: {
       async sendCommand(commandBytes) {
-        if (commandBytes[0] === 5 && commandBytes[1] === 2) {
-          return {
-            event: {
-              event: {
-                count: 3,
-              },
-            },
-          };
+        if (startsWith(commandBytes, [5, 2, 0])) {
+          return response(['source', 'emitter', 'count'], { count: 3 });
         }
 
-        if (commandBytes[0] === 5 && commandBytes[1] === 3) {
+        if (startsWith(commandBytes, [5, 2, 1])) {
           infoAttempts++;
-          if (commandBytes[2] === 0) {
-            return {
-              event: {
-                event: {
-                  data: { identifier: 'emitter-id' },
-                },
-              },
-            };
+          if (commandBytes[3] === 0) {
+            return response(['source', 'emitter', 'info'], {
+              info: { identifier: 'emitter-id', fluxRange: { start: Flux.relative(0), end: Flux.relative(1) } },
+            });
           }
           throw timeout;
         }
@@ -196,41 +204,19 @@ function spectralMeasurementsFromJson(spectralDataJson) {
   assert(!!emitter.identifier(), 'sampleEmitter returns an emitter');
 }
 
-// --- Runtime host fallback ---
+// --- Runtime answers its host from Host Info alone ---
 {
-  const hostInfo = {
-    identifier: '12345678-1234-1234-1234-123456789abc',
-    version: new Version(1, 2, 3),
-  };
-  let runtimeHostAttempts = 0;
-  let hostInfoAttempts = 0;
-
   const runtime = new Runtime({
     connected: true,
     async sendCommand(commandBytes) {
-      if (commandBytes[0] === 2 && commandBytes[1] === 1) {
-        runtimeHostAttempts++;
-        throw new Error('Device error: {"type":0}');
-      }
-      if (commandBytes[0] === 1 && commandBytes[1] === 0) {
-        hostInfoAttempts++;
-        return {
-          event: {
-            event: {
-              data: hostInfo,
-            },
-          },
-        };
-      }
       throw new Error(`Unexpected command ${Array.from(commandBytes).join(',')}`);
     },
-  });
+  }, HOST_INFO);
 
   const host = await runtime.host();
-  assert(runtimeHostAttempts === 1, 'Runtime.host first tries Runtime::Host');
-  assert(hostInfoAttempts === 1, 'Runtime.host falls back to Host::Info');
-  assert(host.identifier() === hostInfo.identifier, 'Runtime host fallback returns host info');
-  assert(host.versionString === '1.2.3', 'Runtime host fallback preserves version');
+  assert(host.identifier() === uuidToString(HOST_INFO.identifier), 'Runtime.host returns the Host Info host');
+  assert(host.versionString === '0.3.0', 'Runtime.host keeps the Host Info version');
+  assert(runtime.versionString === '0.3.0', 'Runtime.version is the host version');
 }
 
 // --- Host WiFi setup helpers ---
@@ -246,32 +232,22 @@ function spectralMeasurementsFromJson(spectralDataJson) {
   let joinNetwork = null;
   let joinCredentials = null;
 
+  let scanInterface = null;
+  let joinInterface = null;
   const host = new Host({
     async sendCommand(commandBytes, resource, context, options) {
-      if (commandBytes[0] === 1 && commandBytes[1] === 3) {
+      if (startsWith(commandBytes, [1, 2, 1])) {
         scanOptions = options;
-        return {
-          event: {
-            event: {
-              type: 'networkScanComplete',
-              networks,
-            },
-          },
-        };
+        scanInterface = commandBytes[3];
+        return response(['host', 'network', 'scanComplete'], { networks });
       }
 
-      if (commandBytes[0] === 1 && commandBytes[1] === 4) {
-        const decoder = new PostcardDecoder(commandBytes.slice(2));
+      if (startsWith(commandBytes, [1, 2, 2])) {
+        const decoder = new PostcardDecoder(commandBytes.slice(3));
+        joinInterface = decoder.enumVariant();
         joinNetwork = decodeNetwork(decoder);
         joinCredentials = decodeNetworkCredentials(decoder);
-        return {
-          event: {
-            event: {
-              type: 'networkJoinComplete',
-              network: joinNetwork,
-            },
-          },
-        };
+        return response(['host', 'network', 'joinComplete'], { network: joinNetwork });
       }
 
       throw new Error(`Unexpected command ${Array.from(commandBytes).join(',')}`);
@@ -288,6 +264,7 @@ function spectralMeasurementsFromJson(spectralDataJson) {
   assert(typeof scanOptions.responsePredicate === 'function', 'Host.wifiScan waits for scan completion');
   assert(joinNetwork.network.ssid === 'Studio WiFi', 'Host.wifiJoin encodes target SSID');
   assert(joinCredentials.credentials.password === 'secret-pass', 'Host.wifiJoin encodes password credentials');
+  assert(scanInterface === NetworkInterface.Wifi && joinInterface === NetworkInterface.Wifi, 'Host Wi-Fi helpers name the Wi-Fi interface');
 }
 
 // --- Transport waits for terminal correlated WiFi event ---
@@ -297,33 +274,68 @@ function spectralMeasurementsFromJson(spectralDataJson) {
   transport.writer = { write: async () => {} };
 
   const networks = [Network.wifi({ ssid: 'Studio WiFi', auth: WifiAuth.Secured })];
-  const response = transport.sendCommand(
-    Commands.hostNetworkScan([Network.wifi()]),
+  const pending = transport.sendCommand(
+    Commands.hostNetworkScan(NetworkInterface.Wifi, [Network.wifi()]),
     null,
     null,
     {
       timeoutMs: 100,
-      responsePredicate: (message) => (
-        message.event?.type === 'host'
-        && message.event.event?.type === 'networkScanComplete'
-      ),
+      responsePredicate: (message) => message.event?.event?.event?.type === 'scanComplete',
     },
   );
 
   const [contextId] = transport.pendingRequests.keys();
   const context = uuidFromString(contextId);
 
-  transport._handleFrame(hostEventFrame(context, HostEvt.NetworkScanStart, (enc) => {
+  transport._handleFrame(hostEventFrame(context, [HOST_EVENT_NETWORK, NETWORK_EVENT_SCAN_START], (enc) => {
     encodeNetworkList(enc, [Network.wifi()]);
   }));
   assert(transport.pendingRequests.has(contextId), 'Transport keeps WiFi scan pending after start event');
 
-  transport._handleFrame(hostEventFrame(context, HostEvt.NetworkScanComplete, (enc) => {
+  transport._handleFrame(hostEventFrame(context, [HOST_EVENT_NETWORK, NETWORK_EVENT_SCAN_COMPLETE], (enc) => {
     encodeNetworkList(enc, networks);
   }));
-  const message = await response;
+  const message = await pending;
   assert(!transport.pendingRequests.has(contextId), 'Transport clears WiFi scan after complete event');
-  assert(message.event.event.networks[0].network.ssid === 'Studio WiFi', 'Transport resolves with scan completion');
+  assert(message.event.event.event.networks[0].network.ssid === 'Studio WiFi', 'Transport resolves with scan completion');
+}
+
+// --- Emitters read flux range from info and spectral data in batches ---
+{
+  const sent = [];
+  const transport = {
+    async sendCommand(commandBytes) {
+      sent.push(Array.from(commandBytes));
+      if (startsWith(commandBytes, [6, 2, 0])) {
+        return response(['emitter', 'spectralData', 'info'], {
+          info: { identifier: uuidV4(), domain: { start: 380, end: 420 }, sampleCount: 41 },
+        });
+      }
+      if (startsWith(commandBytes, [6, 2, 2])) {
+        const dec = new PostcardDecoder(commandBytes.slice(3));
+        const start = dec.u32();
+        const end = dec.u32();
+        const samples = [];
+        for (let index = start; index < end; index += 1) samples.push({ wavelength: 380 + index, measurement: index / 40 });
+        return response(['emitter', 'spectralData', 'sampleBatch'], { samples });
+      }
+      throw new Error(`Unexpected command ${Array.from(commandBytes).join(',')}`);
+    },
+  };
+  const emitter = new Emitter({
+    transport,
+    info: { identifier: uuidV4(), fluxRange: { start: Flux.relative(0), end: Flux.relative(0.8) } },
+  });
+
+  const range = await emitter.fluxRange();
+  assert(range.min === 0 && Math.abs(range.max - 0.8) < 1e-6 && sent.length === 0, 'Emitter.fluxRange reads its info without a command');
+
+  const spectralData = await emitter.spectralData();
+  assert(spectralData.sampleCount() === 41 && spectralData.wavelengths()[40] === 420, 'Emitter.spectralData reads every sample');
+  assert(
+    JSON.stringify(sent.map((bytes) => bytes.slice(0, 5))) === JSON.stringify([[6, 2, 0], [6, 2, 2, 0, 32], [6, 2, 2, 32, 41]]),
+    'Emitter.spectralData asks Info, then batches of 32',
+  );
 }
 
 // --- Transport clears RTS before DTR on macOS only ---
@@ -462,51 +474,29 @@ function spectralMeasurementsFromJson(spectralDataJson) {
   const runtime = new Runtime({
     connected: true,
     async sendCommand(commandBytes) {
-      if (commandBytes[0] === 2 && commandBytes[1] === 4) {
-        return {
-          event: {
-            event: {
-              type: 'settingGet',
-              key: CONFIGURATION_PRESETS_KEY,
-              setting: {
-                type: 'public',
-                bytes: presetBytes.result(),
-              },
-            },
-          },
-        };
+      if (startsWith(commandBytes, [2, 3, 0])) {
+        return response(['runtime', 'setting', 'get'], {
+          key: CONFIGURATION_PRESETS_KEY,
+          setting: { type: 'public', bytes: presetBytes.result() },
+        });
       }
 
-      if (commandBytes[0] === 2 && commandBytes[1] === 5) {
-        const decoder = new PostcardDecoder(commandBytes.slice(2));
+      if (startsWith(commandBytes, [2, 3, 1])) {
+        const decoder = new PostcardDecoder(commandBytes.slice(3));
         const key = decoder.string();
         savedPresetBytes = decoder.bytes();
-        return {
-          event: {
-            event: {
-              type: 'settingSet',
-              key,
-            },
-          },
-        };
+        return response(['runtime', 'setting', 'set'], { key });
       }
 
-      if (commandBytes[0] === 2 && commandBytes[1] === 6) {
-        const decoder = new PostcardDecoder(commandBytes.slice(2));
+      if (startsWith(commandBytes, [2, 3, 2])) {
+        const decoder = new PostcardDecoder(commandBytes.slice(3));
         deleteKey = decoder.string();
-        return {
-          event: {
-            event: {
-              type: 'settingDelete',
-              key: deleteKey,
-            },
-          },
-        };
+        return response(['runtime', 'setting', 'delete'], { key: deleteKey });
       }
 
       throw new Error(`Unexpected command ${Array.from(commandBytes).join(',')}`);
     },
-  });
+  }, HOST_INFO);
 
   const presets = await runtime.configurationPresets();
   assertConfigurationListEq(
@@ -536,38 +526,23 @@ function spectralMeasurementsFromJson(spectralDataJson) {
   const runtime = new Runtime({
     connected: true,
     async sendCommand(commandBytes) {
-      if (commandBytes[0] === 2 && commandBytes[1] === 4) {
-        return {
-          event: {
-            event: {
-              type: 'settingGet',
-              key: SENSOR_DATA_STREAMS_KEY,
-              setting: {
-                type: 'public',
-                bytes: streamBytes.result(),
-              },
-            },
-          },
-        };
+      if (startsWith(commandBytes, [2, 3, 0])) {
+        return response(['runtime', 'setting', 'get'], {
+          key: SENSOR_DATA_STREAMS_KEY,
+          setting: { type: 'public', bytes: streamBytes.result() },
+        });
       }
 
-      if (commandBytes[0] === 2 && commandBytes[1] === 5) {
-        const decoder = new PostcardDecoder(commandBytes.slice(2));
+      if (startsWith(commandBytes, [2, 3, 1])) {
+        const decoder = new PostcardDecoder(commandBytes.slice(3));
         const key = decoder.string();
         savedStreamBytes = decoder.bytes();
-        return {
-          event: {
-            event: {
-              type: 'settingSet',
-              key,
-            },
-          },
-        };
+        return response(['runtime', 'setting', 'set'], { key });
       }
 
       throw new Error(`Unexpected command ${Array.from(commandBytes).join(',')}`);
     },
-  });
+  }, HOST_INFO);
 
   const streams = await runtime.sensorDataStreams();
   assert(streams.length === 1 && streams[0] === SensorStream.FDC1004, 'Runtime.sensorDataStreams loads enabled streams');

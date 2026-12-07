@@ -1,8 +1,8 @@
 /**
  * Enody protocol message types and serialization.
  *
- * Mirrors the Rust enums/structs in enody-rs/src/message.rs exactly,
- * using postcard binary encoding with matching variant indices.
+ * Mirrors the enums and structs of enody-rs 0.3.0 (`src/message.rs`, `src/subject.rs` and the
+ * `Error` enum in `src/lib.rs`) with postcard encoding and matching variant indices.
  */
 
 import { PostcardEncoder, PostcardDecoder, uuidV4 } from './postcard.js';
@@ -168,59 +168,67 @@ export function decodeVersion(dec) {
   return new Version(dec.u8(), dec.u8(), dec.u16());
 }
 
+
+export const FIRMWARE_VERSION_MIN = Object.freeze(new Version(0, 3, 0));
+
 // --- Info structs ---
 
-export function decodeHostInfo(dec) {
+function decodeVersionedInfo(dec) {
   return {
     version: decodeVersion(dec),
     identifier: dec.uuid(),
   };
 }
 
-export function decodeFixtureInfo(dec) {
+function decodeIdentifierInfo(dec) {
   return { identifier: dec.uuid() };
 }
 
-export function decodeSourceInfo(dec) {
-  return { identifier: dec.uuid() };
+function decodeRange(dec, decodeBound) {
+  return { start: decodeBound(dec), end: decodeBound(dec) };
 }
 
-export function decodeEmitterInfo(dec) {
-  return { identifier: dec.uuid() };
-}
-
-export function decodeSpectralDataInfo(dec) {
-  return { identifier: dec.uuid() };
-}
-
-export function decodeRuntimeInfo(dec) {
+function decodeEmitterInfo(dec) {
   return {
-    version: decodeVersion(dec),
     identifier: dec.uuid(),
+    fluxRange: decodeRange(dec, decodeFlux),
   };
 }
 
-export function decodeEnvironmentInfo(dec) {
-  return { identifier: dec.uuid() };
+function decodeSpectralDataInfo(dec) {
+  return {
+    identifier: dec.uuid(),
+    domain: decodeRange(dec, (decoder) => decoder.f32()),
+    sampleCount: dec.u32(),
+  };
 }
 
-// --- SpectralSample ---
-
-export function decodeSpectralSample(dec) {
+function decodeSpectralSample(dec) {
   return {
     wavelength: dec.f32(),
     measurement: dec.f32(),
   };
 }
 
+function decodeSpectralSampleList(dec) {
+  const count = dec.varint();
+  const samples = [];
+  for (let index = 0; index < count; index += 1) {
+    samples.push(decodeSpectralSample(dec));
+  }
+  return samples;
+}
+
 // --- LogEvent ---
 
-export const LogLevelNames = [null, 'Error', 'Warn', 'Info', 'Debug', 'Trace'];
+// serde writes a unit variant's index, not its discriminant, so `LogLevel::Error = 1` is 0 on the
+// wire.
+export const LogLevelNames = ['Error', 'Warn', 'Info', 'Debug', 'Trace'];
 
-export function decodeLogEvent(dec) {
+function decodeLogEvent(dec) {
   const level = dec.enumVariant();
   const output = dec.string();
-  return { level, levelName: LogLevelNames[level] || 'Unknown', output };
+  return { level, levelName: LogLevelNames[level] ?? `LogLevel(${level})`, output };
 }
 
 // --- Sensor data streams ---
@@ -231,7 +239,9 @@ export const SensorStream = {
   FDC1004: 0,
 };
 
-const INTERNAL_EVENT_SENSOR_DATA_VARIANT = 9;
+// Sensor data is an enody-internal event that enody-rs leaves as a bare `Event::Internal`:
+// `InternalEvent::SensorData` and `SensorDataEvent::FDC1004` in enody-internal's message.rs.
+const INTERNAL_EVENT_SENSOR_DATA_VARIANT = 10;
 const SENSOR_DATA_EVENT_FDC1004_VARIANT = 0;
 
 export function encodeSensorStreams(enc, streams) {
@@ -260,12 +270,11 @@ function decodeSensorSampleBatch(dec) {
 }
 
 function decodeSensorDataEvent(dec) {
-  const variant = dec.enumVariant();
-  if (variant === SENSOR_DATA_EVENT_FDC1004_VARIANT) {
-    return { type: 'fdc1004', samples: decodeSensorSampleBatch(dec) };
+  const stream = dec.enumVariant();
+  if (stream === SENSOR_DATA_EVENT_FDC1004_VARIANT) {
+    return { stream: SensorStream.FDC1004, samples: decodeSensorSampleBatch(dec) };
   }
-
-  return { type: 'unknown' };
+  return { stream };
 }
 
 // --- Network setup ---
@@ -296,9 +305,11 @@ export const WifiCredentialsType = {
   Password: 0,
 };
 
+const utf8 = new TextEncoder();
+
 function assertMaxLength(value, maxLength, label) {
-  if (String(value).length > maxLength) {
-    throw new Error(`${label} must be ${maxLength} characters or fewer`);
+  if (utf8.encode(String(value)).length > maxLength) {
+    throw new RangeError(`${label} must be ${maxLength} bytes or fewer`);
   }
 }
 
@@ -482,43 +493,464 @@ export function decodeToken(dec) {
   };
 }
 
-// --- Command type indices (matching Rust enum order) ---
 
-export const CommandType = {
-  Internal: 0,
-  Host: 1,
-  Runtime: 2,
-  Environment: 3,
-  Fixture: 4,
-  Source: 5,
-  Emitter: 6,
+// --- Settings, tokens, interfaces and subscriptions ---
+
+export const SETTING_KEY_MAX_LEN = 64;
+export const SETTING_VALUE_MAX_LEN = 128;
+export const TOKEN_STRING_MAX_LEN = 64;
+export const SUBJECT_MAX_LEN = 56;
+
+export const StoredSettingType = {
+  Missing: 0,
+  Public: 1,
+  Private: 2,
 };
 
-export const HostCmd = {
-  Info: 0,
-  FixtureCount: 1,
-  FixtureInfo: 2,
-  NetworkScan: 3,
-  NetworkJoin: 4,
+export const NetworkInterface = {
+  Usb: 0,
+  Wifi: 1,
+  Bluetooth: 2,
 };
-export const RuntimeCmd = {
-  Info: 0,
-  Host: 1,
-  EnvironmentCount: 2,
-  EnvironmentInfo: 3,
-  SettingGet: 4,
-  SettingSet: 5,
-  SettingDelete: 6,
-  SettingReset: 7,
-  TokenGenerate: 8,
-  TokenRevoke: 9,
-};
-export const FixtureCmd = { Info: 0, Display: 1, SourceCount: 2, SourceInfo: 3 };
-export const SourceCmd = { Info: 0, Display: 1, EmitterCount: 2, EmitterInfo: 3 };
-export const EmitterCmd = { Info: 0, FluxRange: 1, FluxSet: 2, SpectralData: 3 };
-export const SpectralDataCmd = { Info: 0, Domain: 1, SampleCount: 2, Sample: 3, SampleBatch: 4 };
 
-// --- Event type indices ---
+export const NetworkInterfaceNames = ['Usb', 'Wifi', 'Bluetooth'];
+
+function networkInterfaceName(networkInterface) {
+  return NetworkInterfaceNames[networkInterface] ?? `NetworkInterface(${networkInterface})`;
+}
+
+function encodeBoundedString(enc, value, maxLength, label) {
+  assertMaxLength(value, maxLength, label);
+  enc.string(value);
+}
+
+function encodeSettingValue(enc, value) {
+  if (value.length > SETTING_VALUE_MAX_LEN) {
+    throw new RangeError(`A setting value must be ${SETTING_VALUE_MAX_LEN} bytes or fewer`);
+  }
+  enc.bytes(value);
+}
+
+function encodeBoundedList(enc, items, maxLength, label, encodeItems) {
+  if (items.length > maxLength) {
+    throw new RangeError(`${label} must hold ${maxLength} or fewer`);
+  }
+  encodeItems(enc, items);
+}
+
+// --- Subjects ---
+
+export const EVENT_SUBJECT = 'dev.enody.event';
+export const COMMAND_SUBJECT = 'dev.enody.command';
+
+/** The subjects firmware pushes to a subscriber, as filters. */
+export const Subjects = Object.freeze({
+  internal: 'dev.enody.event.internal',
+  fixtureState: 'dev.enody.event.fixture.state',
+  gestures: 'dev.enody.event.runtime.gesture.>',
+});
+
+function subjectToken(name) {
+  return name.replace(/[A-Z]/g, (letter, offset) => `${offset > 0 ? '-' : ''}${letter.toLowerCase()}`);
+}
+
+/** The subject of a decoded event, such as `dev.enody.event.host.fixture.count`. */
+export function eventSubject(event) {
+  const tokens = [EVENT_SUBJECT];
+  for (let level = event; level; level = level.event) {
+    tokens.push(subjectToken(level.type));
+  }
+  return tokens.join('.');
+}
+
+/** Whether a NATS-style pattern (`*` for one token, a final `>` for one or more) matches a subject. */
+export function subjectMatches(pattern, subject) {
+  const expectedTokens = pattern.split('.');
+  const actualTokens = subject.split('.');
+  for (let index = 0; ; index += 1) {
+    const expected = expectedTokens[index];
+    const actual = actualTokens[index];
+    if (expected === '>' && actual !== undefined) {
+      return index === expectedTokens.length - 1;
+    }
+    if (expected === undefined || actual === undefined) {
+      return expected === actual;
+    }
+    if (expected !== '*' && expected !== actual) {
+      return false;
+    }
+  }
+}
+
+const FILTER_SUBJECT_VARIANT = 0;
+
+function encodeFilter(enc, pattern) {
+  assertMaxLength(pattern, SUBJECT_MAX_LEN, 'A subscription filter');
+  enc.enumVariant(FILTER_SUBJECT_VARIANT);
+  enc.string(pattern);
+}
+
+function decodeFilter(dec) {
+  const variant = dec.enumVariant();
+  if (variant !== FILTER_SUBJECT_VARIANT) {
+    throw new Error(`Unknown Filter variant: ${variant}`);
+  }
+  return dec.string();
+}
+
+// --- States and transitions ---
+
+export const TransitionMethodType = { Linear: 0 };
+
+export class Transition {
+  /** A transition to `target` ({ configuration, flux }) over `durationMs` milliseconds. */
+  static linear(target, durationMs) {
+    return { target, method: { type: TransitionMethodType.Linear, durationMs } };
+  }
+}
+
+const NANOS_PER_SECOND = 1e9;
+
+function encodeDuration(enc, milliseconds) {
+  if (!Number.isFinite(milliseconds) || milliseconds < 0) {
+    throw new RangeError('A duration is a non-negative number of milliseconds');
+  }
+  const nanos = Math.round(milliseconds * 1e6);
+  const secs = Math.floor(nanos / NANOS_PER_SECOND);
+  enc.u64(secs);
+  enc.u32(nanos - secs * NANOS_PER_SECOND);
+}
+
+function decodeDuration(dec) {
+  const secs = dec.u64();
+  const nanos = dec.u32();
+  return secs * 1000 + nanos / 1e6;
+}
+
+function encodeState(enc, state) {
+  encodeConfiguration(enc, state.configuration);
+  encodeFlux(enc, state.flux);
+}
+
+function decodeState(dec) {
+  return { configuration: decodeConfiguration(dec), flux: decodeFlux(dec) };
+}
+
+function encodeTransition(enc, transition) {
+  encodeState(enc, transition.target);
+  if (transition.method.type !== TransitionMethodType.Linear) {
+    throw new Error(`Unknown TransitionMethod variant: ${transition.method.type}`);
+  }
+  enc.enumVariant(TransitionMethodType.Linear);
+  encodeDuration(enc, transition.method.durationMs);
+}
+
+function decodeTransition(dec) {
+  const target = decodeState(dec);
+  const method = dec.enumVariant();
+  if (method !== TransitionMethodType.Linear) {
+    throw new Error(`Unknown TransitionMethod variant: ${method}`);
+  }
+  return { target, method: { type: method, durationMs: decodeDuration(dec) } };
+}
+
+// --- Commands ---
+
+// The command enums, in their Rust order: a name is a variant, and an array is a variant holding
+// the enum it lists after its name.
+const COUNT_INFO = ['Count', 'Info'];
+const COMMAND_TREE = [
+  'Internal',
+  ['Host', 'Info', ['Fixture', ...COUNT_INFO], ['Network', ['Interface', ...COUNT_INFO], 'Scan', 'Join']],
+  ['Runtime', 'Info', 'Host', ['Environment', ...COUNT_INFO],
+    ['Setting', 'Get', 'Set', 'Delete', 'Reset'],
+    ['Token', 'Generate', 'Revoke', 'RevokeAll'],
+    ['Subscription', 'Count', 'Info', 'Add', 'Remove', 'Clear']],
+  ['Environment', 'Info', 'Display', ['Runtime', ...COUNT_INFO], ['Fixture', ...COUNT_INFO]],
+  ['Fixture', 'Info', 'Display', ['Source', ...COUNT_INFO], 'State', 'Transition'],
+  ['Source', 'Info', 'Display', ['Emitter', ...COUNT_INFO], 'State', 'Transition'],
+  ['Emitter', 'Info', 'FluxSet', ['SpectralData', 'Info', 'Sample', 'SampleBatch'], 'State'],
+];
+
+function variantName(entry) {
+  return typeof entry === 'string' ? entry : entry[0];
+}
+
+function variantChildren(entry) {
+  return typeof entry === 'string' ? [] : entry.slice(1);
+}
+
+function encodeCommand(path, encodePayload = null) {
+  const enc = new PostcardEncoder();
+  let level = COMMAND_TREE;
+  for (const name of path) {
+    const index = level.findIndex((entry) => variantName(entry) === name);
+    if (index < 0) {
+      throw new Error(`Unknown command: ${path.join('.')}`);
+    }
+    enc.enumVariant(index);
+    level = variantChildren(level[index]);
+  }
+  encodePayload?.(enc);
+  return enc.result();
+}
+
+function readCommandPath(dec) {
+  const names = [];
+  let level = COMMAND_TREE;
+  for (;;) {
+    const index = dec.enumVariant();
+    const entry = level[index];
+    if (entry === undefined) {
+      names.push(`Variant(${index})`);
+      return names;
+    }
+    names.push(variantName(entry));
+    level = variantChildren(entry);
+    if (level.length === 0) {
+      return names;
+    }
+  }
+}
+
+export const Commands = {
+  hostInfo: () => encodeCommand(['Host', 'Info']),
+  hostFixtureCount: () => encodeCommand(['Host', 'Fixture', 'Count']),
+  hostFixtureInfo: (index) => encodeCommand(['Host', 'Fixture', 'Info'], (enc) => enc.u32(index)),
+  hostNetworkInterfaceCount: () => encodeCommand(['Host', 'Network', 'Interface', 'Count']),
+  hostNetworkInterfaceInfo: (index) => encodeCommand(['Host', 'Network', 'Interface', 'Info'], (enc) => enc.u32(index)),
+  hostNetworkScan: (networkInterface, filters) => encodeCommand(['Host', 'Network', 'Scan'], (enc) => {
+    enc.enumVariant(networkInterface);
+    encodeBoundedList(enc, filters, NETWORK_SCAN_FILTER_MAX_LEN, 'Scan filters', encodeNetworkList);
+  }),
+  hostNetworkJoin: (networkInterface, network, credentials) => encodeCommand(['Host', 'Network', 'Join'], (enc) => {
+    enc.enumVariant(networkInterface);
+    encodeNetwork(enc, network);
+    encodeNetworkCredentials(enc, credentials);
+  }),
+
+  runtimeInfo: () => encodeCommand(['Runtime', 'Info']),
+  runtimeHost: () => encodeCommand(['Runtime', 'Host']),
+  runtimeEnvironmentCount: () => encodeCommand(['Runtime', 'Environment', 'Count']),
+  runtimeEnvironmentInfo: (index) => encodeCommand(['Runtime', 'Environment', 'Info'], (enc) => enc.u32(index)),
+  runtimeSettingGet: (key) => encodeCommand(['Runtime', 'Setting', 'Get'], (enc) => {
+    encodeBoundedString(enc, key, SETTING_KEY_MAX_LEN, 'A setting key');
+  }),
+  runtimeSettingSet: (key, value) => encodeCommand(['Runtime', 'Setting', 'Set'], (enc) => {
+    encodeBoundedString(enc, key, SETTING_KEY_MAX_LEN, 'A setting key');
+    encodeSettingValue(enc, value);
+  }),
+  runtimeSettingDelete: (key) => encodeCommand(['Runtime', 'Setting', 'Delete'], (enc) => {
+    encodeBoundedString(enc, key, SETTING_KEY_MAX_LEN, 'A setting key');
+  }),
+  runtimeSettingReset: () => encodeCommand(['Runtime', 'Setting', 'Reset']),
+  runtimeTokenGenerate: () => encodeCommand(['Runtime', 'Token', 'Generate']),
+  runtimeTokenRevoke: (keyId) => encodeCommand(['Runtime', 'Token', 'Revoke'], (enc) => {
+    encodeBoundedString(enc, keyId, TOKEN_STRING_MAX_LEN, 'A token key ID');
+  }),
+  runtimeTokenRevokeAll: () => encodeCommand(['Runtime', 'Token', 'RevokeAll']),
+  runtimeSubscriptionCount: () => encodeCommand(['Runtime', 'Subscription', 'Count']),
+  runtimeSubscriptionInfo: (index) => encodeCommand(['Runtime', 'Subscription', 'Info'], (enc) => enc.u32(index)),
+  runtimeSubscriptionAdd: (pattern) => encodeCommand(['Runtime', 'Subscription', 'Add'], (enc) => encodeFilter(enc, pattern)),
+  runtimeSubscriptionRemove: (pattern) => encodeCommand(['Runtime', 'Subscription', 'Remove'], (enc) => encodeFilter(enc, pattern)),
+  runtimeSubscriptionClear: () => encodeCommand(['Runtime', 'Subscription', 'Clear']),
+
+  environmentInfo: () => encodeCommand(['Environment', 'Info']),
+  environmentDisplay: (configuration, flux) => encodeCommand(['Environment', 'Display'], (enc) => {
+    encodeConfiguration(enc, configuration);
+    encodeFlux(enc, flux);
+  }),
+  environmentRuntimeCount: () => encodeCommand(['Environment', 'Runtime', 'Count']),
+  environmentRuntimeInfo: (index) => encodeCommand(['Environment', 'Runtime', 'Info'], (enc) => enc.u32(index)),
+  environmentFixtureCount: () => encodeCommand(['Environment', 'Fixture', 'Count']),
+  environmentFixtureInfo: (index) => encodeCommand(['Environment', 'Fixture', 'Info'], (enc) => enc.u32(index)),
+
+  fixtureInfo: () => encodeCommand(['Fixture', 'Info']),
+  fixtureDisplay: (configuration, flux) => encodeCommand(['Fixture', 'Display'], (enc) => {
+    encodeConfiguration(enc, configuration);
+    encodeFlux(enc, flux);
+  }),
+  fixtureSourceCount: () => encodeCommand(['Fixture', 'Source', 'Count']),
+  fixtureSourceInfo: (index) => encodeCommand(['Fixture', 'Source', 'Info'], (enc) => enc.u32(index)),
+  fixtureState: () => encodeCommand(['Fixture', 'State']),
+  fixtureTransition: (transition) => encodeCommand(['Fixture', 'Transition'], (enc) => encodeTransition(enc, transition)),
+
+  sourceInfo: () => encodeCommand(['Source', 'Info']),
+  sourceDisplay: (configuration, flux) => encodeCommand(['Source', 'Display'], (enc) => {
+    encodeConfiguration(enc, configuration);
+    encodeFlux(enc, flux);
+  }),
+  sourceEmitterCount: () => encodeCommand(['Source', 'Emitter', 'Count']),
+  sourceEmitterInfo: (index) => encodeCommand(['Source', 'Emitter', 'Info'], (enc) => enc.u32(index)),
+  sourceState: () => encodeCommand(['Source', 'State']),
+  sourceTransition: (transition) => encodeCommand(['Source', 'Transition'], (enc) => encodeTransition(enc, transition)),
+
+  emitterInfo: () => encodeCommand(['Emitter', 'Info']),
+  emitterFluxSet: (flux) => encodeCommand(['Emitter', 'FluxSet'], (enc) => encodeFlux(enc, flux)),
+  emitterSpectralDataInfo: () => encodeCommand(['Emitter', 'SpectralData', 'Info']),
+  emitterSpectralDataSample: (index) => encodeCommand(['Emitter', 'SpectralData', 'Sample'], (enc) => enc.u32(index)),
+  emitterSpectralDataSampleBatch: (start, end) => encodeCommand(['Emitter', 'SpectralData', 'SampleBatch'], (enc) => {
+    enc.u32(start);
+    enc.u32(end);
+  }),
+  emitterState: () => encodeCommand(['Emitter', 'State']),
+};
+
+/** Whether encoded command bytes are `Command::Host(HostCommand::Info)`. */
+export function isHostInfoCommand(commandBytes) {
+  return commandBytes.length === 2 && commandBytes[0] === 1 && commandBytes[1] === 0;
+}
+
+function encodeUuidOption(enc, uuid) {
+  enc.option(uuid, (e, v) => e.uuid(v));
+}
+
+export function buildCommandMessage(command, resource = null, context = null) {
+  const identifier = uuidV4();
+  const enc = new PostcardEncoder();
+
+  // Message::Command
+  enc.enumVariant(0);
+
+  enc.uuid(identifier);
+  encodeUuidOption(enc, context);
+  encodeUuidOption(enc, resource);
+  enc.buf.push(...command);
+
+  return { identifier, data: frameBytes(enc.result()) };
+}
+
+const INDEXED_COMMANDS = new Set([
+  'Host.Fixture.Info',
+  'Host.Network.Interface.Info',
+  'Runtime.Environment.Info',
+  'Runtime.Subscription.Info',
+  'Environment.Runtime.Info',
+  'Environment.Fixture.Info',
+  'Fixture.Source.Info',
+  'Source.Emitter.Info',
+  'Emitter.SpectralData.Sample',
+]);
+
+function describeCommandPayload(description, dec) {
+  const { name } = description;
+  if (INDEXED_COMMANDS.has(name)) {
+    description.index = dec.u32();
+    return;
+  }
+  switch (name) {
+    case 'Host.Network.Scan':
+      description.interface = networkInterfaceName(dec.enumVariant());
+      description.filterCount = decodeNetworkList(dec).length;
+      break;
+    case 'Host.Network.Join': {
+      description.interface = networkInterfaceName(dec.enumVariant());
+      description.network = decodeNetwork(dec);
+      const credentials = decodeNetworkCredentials(dec);
+      description.credentialsType = credentials.type;
+      if (credentials.credentials?.type === WifiCredentialsType.Password) {
+        description.passwordLength = credentials.credentials.password.length;
+      }
+      break;
+    }
+    case 'Runtime.Setting.Get':
+    case 'Runtime.Setting.Delete':
+      description.key = dec.string();
+      break;
+    case 'Runtime.Setting.Set':
+      description.key = dec.string();
+      description.valueByteLength = dec.bytes().length;
+      break;
+    case 'Runtime.Token.Revoke':
+      description.keyId = dec.string();
+      break;
+    case 'Runtime.Subscription.Add':
+    case 'Runtime.Subscription.Remove':
+      description.filter = decodeFilter(dec);
+      break;
+    case 'Environment.Display':
+    case 'Fixture.Display':
+    case 'Source.Display':
+      description.configuration = decodeConfiguration(dec);
+      description.flux = decodeFlux(dec);
+      break;
+    case 'Emitter.FluxSet':
+      description.flux = decodeFlux(dec);
+      break;
+    case 'Emitter.SpectralData.SampleBatch':
+      description.start = dec.u32();
+      description.end = dec.u32();
+      break;
+    case 'Fixture.Transition':
+    case 'Source.Transition':
+      description.transition = decodeTransition(dec);
+      break;
+    default:
+      break;
+  }
+}
+
+/** A loggable description of encoded command bytes; a password appears only as its length. */
+export function describeCommand(commandBytes) {
+  try {
+    const dec = new PostcardDecoder(commandBytes);
+    const names = readCommandPath(dec);
+    const description = {
+      name: names.join('.'),
+      subject: [COMMAND_SUBJECT, ...names.map(subjectToken)].join('.'),
+    };
+    describeCommandPayload(description, dec);
+    if (dec.remaining() > 0) {
+      description.remainingBytes = dec.remaining();
+    }
+    return description;
+  } catch (error) {
+    return {
+      name: 'Unknown command',
+      byteLength: commandBytes?.length ?? null,
+      error: error.message,
+    };
+  }
+}
+
+// --- Errors ---
+
+export const ErrorType = {
+  Unknown: 0,
+  Debug: 1,
+  Unsupported: 2,
+  USB: 3,
+  Serialization: 4,
+  Busy: 5,
+  InsufficientData: 6,
+  UnexpectedResponse: 7,
+  Timeout: 8,
+  Argument: 9,
+  Permission: 10,
+  Canceled: 11,
+  Outdated: 12,
+  TokenLimit: 13,
+};
+
+export const ErrorTypeNames = Object.keys(ErrorType);
+
+export function errorTypeName(type) {
+  return ErrorTypeNames[type] ?? `ErrorType(${type})`;
+}
+
+// Firmware builds enody-rs without `std`, where `Error::USB` carries `()`, which is no bytes.
+function decodeError(dec) {
+  const type = dec.enumVariant();
+  const error = { type, name: errorTypeName(type) };
+  if (type === ErrorType.Debug) {
+    error.message = dec.string();
+  } else if (type === ErrorType.Outdated) {
+    error.version = decodeVersion(dec);
+  }
+  return error;
+}
+
+// --- Events ---
 
 export const EventType = {
   Error: 0,
@@ -531,459 +963,197 @@ export const EventType = {
   Emitter: 7,
 };
 
-export const HostEvt = {
-  Info: 0,
-  FixtureCount: 1,
-  FixtureInfo: 2,
-  NetworkScanStart: 3,
-  NetworkScanComplete: 4,
-  NetworkJoinStart: 5,
-  NetworkJoinComplete: 6,
-};
-export const RuntimeEvt = {
-  Info: 0,
-  Log: 1,
-  Host: 2,
-  EnvironmentCount: 3,
-  EnvironmentInfo: 4,
-  SettingGet: 5,
-  SettingSet: 6,
-  SettingDelete: 7,
-  SettingReset: 8,
-  TokenGenerateStart: 9,
-  TokenGenerateApproval: 10,
-  TokenGenerated: 11,
-  TokenRevoked: 12,
-};
-export const FixtureEvt = { Info: 0, Display: 1, SourceCount: 2, SourceInfo: 3 };
-export const SourceEvt = { Info: 0, Display: 1, EmitterCount: 2, EmitterInfo: 3 };
-export const EmitterEvt = { Info: 0, FluxRange: 1, FluxSet: 2, SpectralData: 3 };
-export const SpectralDataEvt = { Info: 0, Domain: 1, SampleCount: 2, Sample: 3, SampleBatch: 4 };
-export const StoredSettingType = {
-  Missing: 0,
-  Public: 1,
-  Private: 2,
-};
-
-// --- Error decoding ---
-
-export const ErrorType = {
-  Unknown: 0, Debug: 1, Unsupported: 2, USB: 3,
-  Serialization: 4, Busy: 5, InsufficientData: 6, UnexpectedResponse: 7,
-  Timeout: 8,
-};
-
-const CommandTypeNames = ['Internal', 'Host', 'Runtime', 'Environment', 'Fixture', 'Source', 'Emitter'];
-const CommandVariantNames = {
-  [CommandType.Host]: ['Info', 'FixtureCount', 'FixtureInfo', 'NetworkScan', 'NetworkJoin'],
-  [CommandType.Runtime]: [
-    'Info',
-    'Host',
-    'EnvironmentCount',
-    'EnvironmentInfo',
-    'SettingGet',
-    'SettingSet',
-    'SettingDelete',
-    'SettingReset',
-    'TokenGenerate',
-    'TokenRevoke',
-  ],
-  [CommandType.Fixture]: ['Info', 'Display', 'SourceCount', 'SourceInfo'],
-  [CommandType.Source]: ['Info', 'Display', 'EmitterCount', 'EmitterInfo'],
-  [CommandType.Emitter]: ['Info', 'FluxRange', 'FluxSet', 'SpectralData'],
-};
-const SpectralDataCommandNames = ['Info', 'Domain', 'SampleCount', 'Sample', 'SampleBatch'];
-
-export const ErrorTypeNames = [
-  'Unknown',
-  'Debug',
-  'Unsupported',
-  'USB',
-  'Serialization',
-  'Busy',
-  'InsufficientData',
-  'UnexpectedResponse',
-  'Timeout',
-];
-
-export function errorTypeName(type) {
-  return ErrorTypeNames[type] ?? `ErrorType(${type})`;
-}
-
-function decodeError(dec) {
+function decodeCountOrInfo(dec, decodeInfo) {
   const variant = dec.enumVariant();
   switch (variant) {
-    case ErrorType.Debug: return { type: variant, name: errorTypeName(variant), message: dec.string() };
-    case ErrorType.USB: return { type: variant, name: errorTypeName(variant), message: dec.string() };
-    default: return { type: variant, name: errorTypeName(variant) };
+    case 0: return { type: 'count', count: dec.u32() };
+    case 1: return { type: 'info', ...decodeInfo(dec) };
+    default: throw new Error(`Unknown Count/Info variant: ${variant}`);
   }
 }
 
-// --- Encode a UUID (option helper) ---
-
-function encodeUuidOption(enc, uuid) {
-  enc.option(uuid, (e, v) => e.uuid(v));
-}
-
-// --- Build and serialize a command message ---
-
-export function buildCommandMessage(command, resource = null, context = null) {
-  const identifier = uuidV4();
-  const enc = new PostcardEncoder();
-
-  // Message::Command = variant 0
-  enc.enumVariant(0);
-
-  // CommandMessage struct fields
-  enc.uuid(identifier);
-  encodeUuidOption(enc, context);
-  encodeUuidOption(enc, resource);
-
-  // Command payload - already encoded by caller into commandBytes
-  enc.buf.push(...command);
-
-  return { identifier, data: frameBytes(enc.result()) };
-}
-
-/** Encode a command enum to raw postcard bytes (without the Message wrapper). */
-export function encodeCommand(type, subVariant, encodeFn) {
-  const enc = new PostcardEncoder();
-  enc.enumVariant(type);
-  enc.enumVariant(subVariant);
-  if (encodeFn) encodeFn(enc);
-  return enc.result();
-}
-
-export function describeCommand(commandBytes) {
-  try {
-    const dec = new PostcardDecoder(commandBytes);
-    const type = dec.enumVariant();
-    const variant = dec.enumVariant();
-    const typeName = CommandTypeNames[type] ?? `CommandType(${type})`;
-    const variantName = CommandVariantNames[type]?.[variant] ?? `Variant(${variant})`;
-    const description = {
-      type,
-      variant,
-      name: `${typeName}.${variantName}`,
-    };
-
-    if (type === CommandType.Host) {
-      if (variant === HostCmd.FixtureInfo) {
-        description.index = dec.u32();
-      } else if (variant === HostCmd.NetworkScan) {
-        description.filterCount = decodeNetworkList(dec).length;
-      } else if (variant === HostCmd.NetworkJoin) {
-        description.network = decodeNetwork(dec);
-        const credentialsType = dec.enumVariant();
-        description.credentialsType = credentialsType;
-        if (credentialsType === NetworkCredentialsType.Wifi) {
-          const wifiCredentialsType = dec.enumVariant();
-          description.wifiCredentialsType = wifiCredentialsType;
-          if (wifiCredentialsType === WifiCredentialsType.Password) {
-            description.passwordLength = dec.string().length;
-          }
-        }
-      }
-    } else if (type === CommandType.Runtime) {
-      if (variant === RuntimeCmd.SettingGet || variant === RuntimeCmd.SettingDelete) {
-        description.key = dec.string();
-      } else if (variant === RuntimeCmd.SettingSet) {
-        description.key = dec.string();
-        description.valueByteLength = dec.bytes().length;
-      } else if (variant === RuntimeCmd.TokenRevoke) {
-        description.keyId = dec.string();
-      }
-    } else if (type === CommandType.Fixture && variant === FixtureCmd.SourceInfo) {
-      description.index = dec.u32();
-    } else if (type === CommandType.Source && variant === SourceCmd.EmitterInfo) {
-      description.index = dec.u32();
-    } else if (type === CommandType.Emitter && variant === EmitterCmd.SpectralData) {
-      const spectralVariant = dec.enumVariant();
-      description.name = `${description.name}.${SpectralDataCommandNames[spectralVariant] ?? `Variant(${spectralVariant})`}`;
-      description.spectralVariant = spectralVariant;
-      if (spectralVariant === SpectralDataCmd.Sample) {
-        description.index = dec.u32();
-      } else if (spectralVariant === SpectralDataCmd.SampleBatch) {
-        description.start = dec.u32();
-        description.end = dec.u32();
-      }
-    }
-
-    if (dec.remaining() > 0) {
-      description.remainingBytes = dec.remaining();
-    }
-
-    return description;
-  } catch (error) {
-    return {
-      name: 'Unknown command',
-      byteLength: commandBytes?.length ?? null,
-      error: error.message,
-    };
-  }
-}
-
-// --- Shortcut command builders ---
-
-export const Commands = {
-  // Host commands
-  hostInfo: () => encodeCommand(CommandType.Host, HostCmd.Info),
-  hostFixtureCount: () => encodeCommand(CommandType.Host, HostCmd.FixtureCount),
-  hostFixtureInfo: (idx) => encodeCommand(CommandType.Host, HostCmd.FixtureInfo, e => e.u32(idx)),
-  hostNetworkScan: (filters) => encodeCommand(CommandType.Host, HostCmd.NetworkScan, (e) => {
-    encodeNetworkList(e, filters);
-  }),
-  hostNetworkJoin: (network, credentials) => encodeCommand(CommandType.Host, HostCmd.NetworkJoin, (e) => {
-    encodeNetwork(e, network);
-    encodeNetworkCredentials(e, credentials);
-  }),
-
-  // Runtime commands
-  runtimeInfo: () => encodeCommand(CommandType.Runtime, RuntimeCmd.Info),
-  runtimeHost: () => encodeCommand(CommandType.Runtime, RuntimeCmd.Host),
-  runtimeSettingGet: (key) => encodeCommand(CommandType.Runtime, RuntimeCmd.SettingGet, (e) => {
-    e.string(key);
-  }),
-  runtimeSettingSet: (key, value) => encodeCommand(CommandType.Runtime, RuntimeCmd.SettingSet, (e) => {
-    e.string(key);
-    e.bytes(value);
-  }),
-  runtimeSettingDelete: (key) => encodeCommand(CommandType.Runtime, RuntimeCmd.SettingDelete, (e) => {
-    e.string(key);
-  }),
-  runtimeSettingReset: () => encodeCommand(CommandType.Runtime, RuntimeCmd.SettingReset),
-  runtimeTokenGenerate: () => encodeCommand(CommandType.Runtime, RuntimeCmd.TokenGenerate),
-  runtimeTokenRevoke: (keyId) => encodeCommand(CommandType.Runtime, RuntimeCmd.TokenRevoke, (e) => {
-    e.string(keyId);
-  }),
-
-  // Fixture commands
-  fixtureInfo: () => encodeCommand(CommandType.Fixture, FixtureCmd.Info),
-  fixtureDisplay: (config, flux) => encodeCommand(CommandType.Fixture, FixtureCmd.Display, e => {
-    encodeConfiguration(e, config);
-    encodeFlux(e, flux);
-  }),
-  fixtureSourceCount: () => encodeCommand(CommandType.Fixture, FixtureCmd.SourceCount),
-  fixtureSourceInfo: (idx) => encodeCommand(CommandType.Fixture, FixtureCmd.SourceInfo, e => e.u32(idx)),
-
-  // Source commands
-  sourceInfo: () => encodeCommand(CommandType.Source, SourceCmd.Info),
-  sourceDisplay: (config, flux) => encodeCommand(CommandType.Source, SourceCmd.Display, e => {
-    encodeConfiguration(e, config);
-    encodeFlux(e, flux);
-  }),
-  sourceEmitterCount: () => encodeCommand(CommandType.Source, SourceCmd.EmitterCount),
-  sourceEmitterInfo: (idx) => encodeCommand(CommandType.Source, SourceCmd.EmitterInfo, e => e.u32(idx)),
-
-  // Emitter commands
-  emitterInfo: () => encodeCommand(CommandType.Emitter, EmitterCmd.Info),
-  emitterFluxRange: () => encodeCommand(CommandType.Emitter, EmitterCmd.FluxRange),
-  emitterFluxSet: (flux) => encodeCommand(CommandType.Emitter, EmitterCmd.FluxSet, e => encodeFlux(e, flux)),
-  emitterSpectralInfo: () => encodeCommand(CommandType.Emitter, EmitterCmd.SpectralData, e => e.enumVariant(SpectralDataCmd.Info)),
-  emitterSpectralDomain: () => encodeCommand(CommandType.Emitter, EmitterCmd.SpectralData, e => e.enumVariant(SpectralDataCmd.Domain)),
-  emitterSpectralSampleCount: () => encodeCommand(CommandType.Emitter, EmitterCmd.SpectralData, e => e.enumVariant(SpectralDataCmd.SampleCount)),
-  emitterSpectralSample: (idx) => encodeCommand(CommandType.Emitter, EmitterCmd.SpectralData, e => {
-    e.enumVariant(SpectralDataCmd.Sample);
-    e.u32(idx);
-  }),
-  emitterSpectralSampleBatch: (start, end) => encodeCommand(CommandType.Emitter, EmitterCmd.SpectralData, e => {
-    e.enumVariant(SpectralDataCmd.SampleBatch);
-    e.u32(start);
-    e.u32(end);
-  }),
-};
-
-// --- Decode event message from raw frame bytes ---
-
-export function decodeMessage(frameData) {
-  const payload = unframeBytes(frameData);
-  const dec = new PostcardDecoder(payload);
-
-  const messageVariant = dec.enumVariant();
-
-  if (messageVariant === 0) {
-    // Command (shouldn't normally receive, but handle gracefully)
-    return { type: 'command', raw: payload };
-  }
-
-  if (messageVariant === 1) {
-    // Event
-    const identifier = dec.uuid();
-    const context = dec.option(d => d.uuid());
-    const resource = dec.option(d => d.uuid());
-    const event = decodeEvent(dec);
-
-    return {
-      type: 'event',
-      identifier,
-      context,
-      resource,
-      event,
-    };
-  }
-
-  throw new Error(`Unknown message variant: ${messageVariant}`);
-}
-
-function decodeEvent(dec) {
+function decodeNetworkEvent(dec) {
   const variant = dec.enumVariant();
   switch (variant) {
-    case EventType.Error:
-      return { type: 'error', error: decodeError(dec) };
-    case EventType.Internal:
-      return decodeInternalEvent(dec);
-    case EventType.Host:
-      return { type: 'host', event: decodeHostEvent(dec) };
-    case EventType.Runtime:
-      return { type: 'runtime', event: decodeRuntimeEvent(dec) };
-    case EventType.Environment:
-      return { type: 'environment', event: decodeEnvironmentEvent(dec) };
-    case EventType.Fixture:
-      return { type: 'fixture', event: decodeFixtureEvent(dec) };
-    case EventType.Source:
-      return { type: 'source', event: decodeSourceEvent(dec) };
-    case EventType.Emitter:
-      return { type: 'emitter', event: decodeEmitterEvent(dec) };
-    default:
-      throw new Error(`Unknown event type: ${variant}`);
+    case 0: return { type: 'interface', event: decodeCountOrInfo(dec, (d) => ({ info: { interface: d.enumVariant() } })) };
+    case 1: return { type: 'scanStart', filters: decodeNetworkList(dec) };
+    case 2: return { type: 'scanComplete', networks: decodeNetworkList(dec) };
+    case 3: return { type: 'joinStart', network: decodeNetwork(dec) };
+    case 4: return { type: 'joinComplete', network: decodeNetwork(dec) };
+    default: throw new Error(`Unknown NetworkEvent variant: ${variant}`);
   }
-}
-
-function decodeInternalEvent(dec) {
-  const variant = dec.enumVariant();
-  if (variant === INTERNAL_EVENT_SENSOR_DATA_VARIANT) {
-    return { type: 'internal', event: { type: 'sensorData', event: decodeSensorDataEvent(dec) } };
-  }
-
-  return { type: 'internal' };
 }
 
 function decodeHostEvent(dec) {
-  const v = dec.enumVariant();
-  switch (v) {
-    case HostEvt.Info: return { type: 'info', data: decodeHostInfo(dec) };
-    case HostEvt.FixtureCount: return { type: 'fixtureCount', count: dec.u32() };
-    case HostEvt.FixtureInfo: return { type: 'fixtureInfo', data: decodeFixtureInfo(dec) };
-    case HostEvt.NetworkScanStart: return { type: 'networkScanStart', filters: decodeNetworkList(dec) };
-    case HostEvt.NetworkScanComplete: return { type: 'networkScanComplete', networks: decodeNetworkList(dec) };
-    case HostEvt.NetworkJoinStart: return { type: 'networkJoinStart', network: decodeNetwork(dec) };
-    case HostEvt.NetworkJoinComplete: return { type: 'networkJoinComplete', network: decodeNetwork(dec) };
-    default: throw new Error(`Unknown HostEvent variant: ${v}`);
-  }
-}
-
-function decodeRuntimeEvent(dec) {
-  const v = dec.enumVariant();
-  switch (v) {
-    case RuntimeEvt.Info: return { type: 'info', data: decodeRuntimeInfo(dec) };
-    case RuntimeEvt.Log: return { type: 'log', data: decodeLogEvent(dec) };
-    case RuntimeEvt.Host: return { type: 'host', data: decodeHostInfo(dec) };
-    case RuntimeEvt.EnvironmentCount: return { type: 'environmentCount', count: dec.u32() };
-    case RuntimeEvt.EnvironmentInfo: return { type: 'environmentInfo', data: decodeEnvironmentInfo(dec) };
-    case RuntimeEvt.SettingGet:
-      return {
-        type: 'settingGet',
-        key: dec.string(),
-        setting: decodeStoredSetting(dec),
-      };
-    case RuntimeEvt.SettingSet:
-      return { type: 'settingSet', key: dec.string() };
-    case RuntimeEvt.SettingDelete:
-      return { type: 'settingDelete', key: dec.string() };
-    case RuntimeEvt.SettingReset:
-      return { type: 'settingReset' };
-    case RuntimeEvt.TokenGenerateStart:
-      return { type: 'tokenGenerateStart' };
-    case RuntimeEvt.TokenGenerateApproval:
-      return { type: 'tokenGenerateApproval', approval: dec.string() };
-    case RuntimeEvt.TokenGenerated:
-      return { type: 'tokenGenerated', token: decodeToken(dec) };
-    case RuntimeEvt.TokenRevoked:
-      return { type: 'tokenRevoked', keyId: dec.string() };
-    default: throw new Error(`Unknown RuntimeEvent variant: ${v}`);
+  const variant = dec.enumVariant();
+  switch (variant) {
+    case 0: return { type: 'info', info: decodeVersionedInfo(dec) };
+    case 1: return { type: 'fixture', event: decodeCountOrInfo(dec, (d) => ({ info: decodeIdentifierInfo(d) })) };
+    case 2: return { type: 'network', event: decodeNetworkEvent(dec) };
+    default: throw new Error(`Unknown HostEvent variant: ${variant}`);
   }
 }
 
 function decodeStoredSetting(dec) {
   const variant = dec.enumVariant();
   switch (variant) {
-    case StoredSettingType.Missing:
-      return { type: 'missing' };
-    case StoredSettingType.Public:
-      return { type: 'public', bytes: dec.bytes() };
-    case StoredSettingType.Private:
-      return { type: 'private' };
-    default:
-      throw new Error(`Unknown StoredSetting variant: ${variant}`);
+    case StoredSettingType.Missing: return { type: 'missing' };
+    case StoredSettingType.Public: return { type: 'public', bytes: dec.bytes() };
+    case StoredSettingType.Private: return { type: 'private' };
+    default: throw new Error(`Unknown StoredSetting variant: ${variant}`);
+  }
+}
+
+function decodeSettingEvent(dec) {
+  const variant = dec.enumVariant();
+  switch (variant) {
+    case 0: return { type: 'get', key: dec.string(), setting: decodeStoredSetting(dec) };
+    case 1: return { type: 'set', key: dec.string() };
+    case 2: return { type: 'delete', key: dec.string() };
+    case 3: return { type: 'reset' };
+    default: throw new Error(`Unknown SettingEvent variant: ${variant}`);
+  }
+}
+
+function decodeTokenEvent(dec) {
+  const variant = dec.enumVariant();
+  switch (variant) {
+    case 0: return { type: 'generateStart' };
+    case 1: return { type: 'generateApproval', method: dec.string() };
+    case 2: return { type: 'generated', token: decodeToken(dec) };
+    case 3: return { type: 'revoked', keyId: dec.string() };
+    case 4: return { type: 'revokedAll' };
+    default: throw new Error(`Unknown TokenEvent variant: ${variant}`);
+  }
+}
+
+function decodeSubscriptionEvent(dec) {
+  const variant = dec.enumVariant();
+  switch (variant) {
+    case 0: return { type: 'count', count: dec.u32() };
+    case 1: return { type: 'info', filter: decodeFilter(dec) };
+    case 2: return { type: 'add', filter: decodeFilter(dec) };
+    case 3: return { type: 'remove', filter: decodeFilter(dec) };
+    case 4: return { type: 'clear' };
+    default: throw new Error(`Unknown SubscriptionEvent variant: ${variant}`);
+  }
+}
+
+function decodeGestureEvent(dec) {
+  const variant = dec.enumVariant();
+  switch (variant) {
+    case 0: return { type: 'tap', taps: dec.u8() };
+    case 1: return { type: 'hold', taps: dec.u8() };
+    case 2: return { type: 'holdEnd' };
+    default: throw new Error(`Unknown GestureEvent variant: ${variant}`);
+  }
+}
+
+function decodeRuntimeEvent(dec) {
+  const variant = dec.enumVariant();
+  switch (variant) {
+    case 0: return { type: 'info', info: decodeVersionedInfo(dec) };
+    case 1: return { type: 'log', log: decodeLogEvent(dec) };
+    case 2: return { type: 'host', info: decodeVersionedInfo(dec) };
+    case 3: return { type: 'environment', event: decodeCountOrInfo(dec, (d) => ({ info: decodeIdentifierInfo(d) })) };
+    case 4: return { type: 'setting', event: decodeSettingEvent(dec) };
+    case 5: return { type: 'token', event: decodeTokenEvent(dec) };
+    case 6: return { type: 'subscription', event: decodeSubscriptionEvent(dec) };
+    case 7: return { type: 'gesture', event: decodeGestureEvent(dec) };
+    default: throw new Error(`Unknown RuntimeEvent variant: ${variant}`);
   }
 }
 
 function decodeEnvironmentEvent(dec) {
-  const v = dec.enumVariant();
-  switch (v) {
-    case 0: return { type: 'info', data: decodeEnvironmentInfo(dec) };
-    case 1: return { type: 'display', config: decodeConfiguration(dec), flux: decodeFlux(dec) };
-    case 2: return { type: 'runtimeCount', count: dec.u32() };
-    case 3: return { type: 'runtimeInfo', data: decodeRuntimeInfo(dec) };
-    case 4: return { type: 'fixtureCount', count: dec.u32() };
-    case 5: return { type: 'fixtureInfo', data: decodeFixtureInfo(dec), index: dec.u32() };
-    default: throw new Error(`Unknown EnvironmentEvent variant: ${v}`);
+  const variant = dec.enumVariant();
+  switch (variant) {
+    case 0: return { type: 'info', info: decodeIdentifierInfo(dec) };
+    case 1: return { type: 'display', configuration: decodeConfiguration(dec), flux: decodeFlux(dec) };
+    case 2: return { type: 'runtime', event: decodeCountOrInfo(dec, (d) => ({ info: decodeVersionedInfo(d) })) };
+    case 3: return {
+      type: 'fixture',
+      event: decodeCountOrInfo(dec, (d) => ({ info: decodeIdentifierInfo(d), index: d.u32() })),
+    };
+    default: throw new Error(`Unknown EnvironmentEvent variant: ${variant}`);
   }
 }
 
-function decodeFixtureEvent(dec) {
-  const v = dec.enumVariant();
-  switch (v) {
-    case FixtureEvt.Info: return { type: 'info', data: decodeFixtureInfo(dec) };
-    case FixtureEvt.Display: return { type: 'display', config: decodeConfiguration(dec), flux: decodeFlux(dec) };
-    case FixtureEvt.SourceCount: return { type: 'sourceCount', count: dec.u32() };
-    case FixtureEvt.SourceInfo: return { type: 'sourceInfo', data: decodeSourceInfo(dec) };
-    default: throw new Error(`Unknown FixtureEvent variant: ${v}`);
-  }
-}
-
-function decodeSourceEvent(dec) {
-  const v = dec.enumVariant();
-  switch (v) {
-    case SourceEvt.Info: return { type: 'info', data: decodeSourceInfo(dec) };
-    case SourceEvt.Display: return { type: 'display', config: decodeConfiguration(dec), flux: decodeFlux(dec) };
-    case SourceEvt.EmitterCount: return { type: 'emitterCount', count: dec.u32() };
-    case SourceEvt.EmitterInfo: return { type: 'emitterInfo', data: decodeEmitterInfo(dec) };
-    default: throw new Error(`Unknown SourceEvent variant: ${v}`);
-  }
-}
-
-function decodeEmitterEvent(dec) {
-  const v = dec.enumVariant();
-  switch (v) {
-    case EmitterEvt.Info: return { type: 'info', data: decodeEmitterInfo(dec) };
-    case EmitterEvt.FluxRange: return { type: 'fluxRange', min: decodeFlux(dec), max: decodeFlux(dec) };
-    case EmitterEvt.FluxSet: return { type: 'fluxSet', flux: decodeFlux(dec) };
-    case EmitterEvt.SpectralData: return { type: 'spectralData', event: decodeSpectralDataEvent(dec) };
-    default: throw new Error(`Unknown EmitterEvent variant: ${v}`);
+// FixtureEvent and SourceEvent share a shape; `child` names the nested Count/Info enum.
+function decodeStatefulEvent(dec, child, decodeChildInfo, enumName) {
+  const variant = dec.enumVariant();
+  switch (variant) {
+    case 0: return { type: 'info', info: decodeIdentifierInfo(dec) };
+    case 1: return { type: 'display', configuration: decodeConfiguration(dec), flux: decodeFlux(dec) };
+    case 2: return { type: child, event: decodeCountOrInfo(dec, (d) => ({ info: decodeChildInfo(d) })) };
+    case 3: return { type: 'state', state: decodeState(dec) };
+    case 4: return { type: 'transitionStart', state: decodeState(dec), transition: decodeTransition(dec) };
+    case 5: return { type: 'transitionEnd', transition: decodeTransition(dec), state: decodeState(dec) };
+    default: throw new Error(`Unknown ${enumName} variant: ${variant}`);
   }
 }
 
 function decodeSpectralDataEvent(dec) {
-  const v = dec.enumVariant();
-  switch (v) {
-    case SpectralDataEvt.Info:
-      return { type: 'info', data: decodeSpectralDataInfo(dec) };
-    case SpectralDataEvt.Domain:
-      return { type: 'domain', min: dec.f32(), max: dec.f32() };
-    case SpectralDataEvt.SampleCount:
-      return { type: 'sampleCount', count: dec.u32() };
-    case SpectralDataEvt.Sample:
-      return { type: 'sample', data: decodeSpectralSample(dec) };
-    case SpectralDataEvt.SampleBatch: {
-      const count = dec.varint(); // heapless::Vec length prefix
-      const samples = [];
-      for (let i = 0; i < count; i++) {
-        samples.push(decodeSpectralSample(dec));
-      }
-      return { type: 'sampleBatch', samples };
-    }
-    default:
-      throw new Error(`Unknown SpectralDataEvent variant: ${v}`);
+  const variant = dec.enumVariant();
+  switch (variant) {
+    case 0: return { type: 'info', info: decodeSpectralDataInfo(dec) };
+    case 1: return { type: 'sample', sample: decodeSpectralSample(dec) };
+    case 2: return { type: 'sampleBatch', samples: decodeSpectralSampleList(dec) };
+    default: throw new Error(`Unknown SpectralDataEvent variant: ${variant}`);
   }
+}
+
+function decodeEmitterEvent(dec) {
+  const variant = dec.enumVariant();
+  switch (variant) {
+    case 0: return { type: 'info', info: decodeEmitterInfo(dec) };
+    case 1: return { type: 'fluxSet', flux: decodeFlux(dec) };
+    case 2: return { type: 'spectralData', event: decodeSpectralDataEvent(dec) };
+    case 3: return { type: 'state', state: { flux: dec.f32() } };
+    default: throw new Error(`Unknown EmitterEvent variant: ${variant}`);
+  }
+}
+
+function decodeInternalEvent(dec) {
+  if (dec.remaining() === 0 || dec.enumVariant() !== INTERNAL_EVENT_SENSOR_DATA_VARIANT) {
+    return { type: 'internal' };
+  }
+  return { type: 'internal', sensorData: decodeSensorDataEvent(dec) };
+}
+
+function decodeEvent(dec) {
+  const variant = dec.enumVariant();
+  switch (variant) {
+    case EventType.Error: return { type: 'error', error: decodeError(dec) };
+    case EventType.Internal: return decodeInternalEvent(dec);
+    case EventType.Host: return { type: 'host', event: decodeHostEvent(dec) };
+    case EventType.Runtime: return { type: 'runtime', event: decodeRuntimeEvent(dec) };
+    case EventType.Environment: return { type: 'environment', event: decodeEnvironmentEvent(dec) };
+    case EventType.Fixture:
+      return { type: 'fixture', event: decodeStatefulEvent(dec, 'source', decodeIdentifierInfo, 'FixtureEvent') };
+    case EventType.Source:
+      return { type: 'source', event: decodeStatefulEvent(dec, 'emitter', decodeEmitterInfo, 'SourceEvent') };
+    case EventType.Emitter: return { type: 'emitter', event: decodeEmitterEvent(dec) };
+    default: throw new Error(`Unknown event type: ${variant}`);
+  }
+}
+
+/** Decode a received frame into `{ type: 'event', identifier, context, resource, event }`. */
+export function decodeMessage(frameData) {
+  const payload = unframeBytes(frameData);
+  const dec = new PostcardDecoder(payload);
+  const messageVariant = dec.enumVariant();
+
+  if (messageVariant === 0) {
+    return { type: 'command', raw: payload };
+  }
+
+  if (messageVariant === 1) {
+    const identifier = dec.uuid();
+    const context = dec.option((d) => d.uuid());
+    const resource = dec.option((d) => d.uuid());
+    const event = decodeEvent(dec);
+    return { type: 'event', identifier, context, resource, event };
+  }
+
+  throw new Error(`Unknown message variant: ${messageVariant}`);
 }

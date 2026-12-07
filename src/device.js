@@ -15,6 +15,7 @@ import {
   Flux,
   Network,
   NetworkCredentials,
+  NetworkInterface,
   SENSOR_DATA_STREAMS_KEY,
   decodeConfigurationList,
   decodeSensorStreams,
@@ -117,6 +118,23 @@ function normalizeIdentifier(identifier) {
 
 function unreachableResource(methodName) {
   throw new Error(`${methodName} requires a device-backed resource`);
+}
+
+/** The event a response holds at `types` (`'runtime', 'setting', 'get'`), or an unexpected-response error. */
+function expectEvent(message, ...types) {
+  let event = { event: message.event };
+  for (const type of types) {
+    event = event.event;
+    if (event?.type !== type) {
+      throw new Error(`Unexpected response: expected ${types.join('.')}, got ${event?.type ?? 'nothing'}`);
+    }
+  }
+  return event;
+}
+
+async function askHostInfo(transport) {
+  const message = await transport.sendCommand(Commands.hostInfo());
+  return expectEvent(message, 'host', 'info').info;
 }
 
 function isCommandTimeout(error) {
@@ -228,31 +246,22 @@ export class Runtime {
     await transport.connect(existingPort);
     emitLog(logger, 'log', 'runtime:connect:transport-ready');
 
+    // Every firmware answers Host Info the same way, so it also tells an outdated host apart.
     try {
       emitLog(logger, 'log', 'host:info:request');
-      const hostMessage = await transport.sendCommand(Commands.hostInfo());
-      const hostInfo = hostMessage.event.event.data;
+      const hostInfo = await askHostInfo(transport);
       emitLog(logger, 'log', 'host:info:response', summarizeDeviceInfo(hostInfo));
-      return new Runtime(transport, hostInfo, { hostInfo });
-    } catch (hostError) {
-      try {
-        const infoMessage = await transport.sendCommand(Commands.runtimeInfo(), null, null, {
-          deviceErrorLogLevel: 'warn',
-        });
-        const info = infoMessage.event.event.data;
-        emitLog(logger, 'log', 'runtime:info:response', summarizeDeviceInfo(info));
-        return new Runtime(transport, info);
-      } catch (runtimeError) {
-        await transport.disconnect();
-        throw hostError;
-      }
+      return new Runtime(transport, hostInfo);
+    } catch (error) {
+      await transport.disconnect();
+      throw error;
     }
   }
 
-  constructor(transport, info = null, options = {}) {
+  constructor(transport, hostInfo) {
     this.transport = transport;
-    this._info = info;
-    this._host = options.hostInfo ? new Host(this.transport, options.hostInfo) : null;
+    this._info = hostInfo;
+    this._host = new Host(this.transport, hostInfo);
   }
 
   identifier() {
@@ -268,76 +277,39 @@ export class Runtime {
   }
 
   async host() {
-    if (this._host) {
-      return this._host;
+    if (!this._host) {
+      this._host = new Host(this.transport, await askHostInfo(this.transport));
     }
-
-    let hostInfo = null;
-
-    try {
-      emitLog(this.transport.logger, 'log', 'runtime:host:request');
-      const message = await this.transport.sendCommand(Commands.runtimeHost());
-      hostInfo = message.event.event.data;
-    } catch (error) {
-      // The existing EP01 firmware path used by the original JS SDK answers a
-      // root Host::Info command even when Runtime::Host is unavailable.
-      emitLog(this.transport.logger, 'log', 'host:info:request');
-      const fallbackMessage = await this.transport.sendCommand(Commands.hostInfo());
-      hostInfo = fallbackMessage.event.event.data;
-    }
-    emitLog(this.transport.logger, 'log', 'host:info:response', summarizeDeviceInfo(hostInfo));
-
-    if (!this._info && hostInfo) {
-      this._info = {
-        identifier: hostInfo.identifier,
-        version: hostInfo.version,
-      };
-    }
-
-    this._host = new Host(this.transport, hostInfo);
     return this._host;
   }
 
+  /** A public setting's bytes, or null when it is missing or private. */
   async settingGetBytes(key) {
     const message = await this.transport.sendCommand(Commands.runtimeSettingGet(key));
-    const event = message.event.event;
-
-    if (event.type !== 'settingGet' || event.key !== key) {
-      throw new Error('Unexpected response while reading runtime setting');
+    const event = expectEvent(message, 'runtime', 'setting', 'get');
+    if (event.key !== key) {
+      throw new Error('Unexpected response: another setting');
     }
-
-    if (event.setting.type === 'public') {
-      return event.setting.bytes;
-    }
-
-    return null;
+    return event.setting.type === 'public' ? event.setting.bytes : null;
   }
 
   async settingSetBytes(key, value) {
     const message = await this.transport.sendCommand(Commands.runtimeSettingSet(key, value));
-    const event = message.event.event;
-
-    if (event.type !== 'settingSet' || event.key !== key) {
-      throw new Error('Unexpected response while writing runtime setting');
+    if (expectEvent(message, 'runtime', 'setting', 'set').key !== key) {
+      throw new Error('Unexpected response: another setting');
     }
   }
 
   async settingDelete(key) {
     const message = await this.transport.sendCommand(Commands.runtimeSettingDelete(key));
-    const event = message.event.event;
-
-    if (event.type !== 'settingDelete' || event.key !== key) {
-      throw new Error('Unexpected response while deleting runtime setting');
+    if (expectEvent(message, 'runtime', 'setting', 'delete').key !== key) {
+      throw new Error('Unexpected response: another setting');
     }
   }
 
   async settingReset() {
     const message = await this.transport.sendCommand(Commands.runtimeSettingReset());
-    const event = message.event.event;
-
-    if (event.type !== 'settingReset') {
-      throw new Error('Unexpected response while resetting runtime settings');
-    }
+    expectEvent(message, 'runtime', 'setting', 'reset');
   }
 
   async settingGet(key, decodeValue) {
@@ -410,21 +382,18 @@ export class Runtime {
       null,
       {
         timeoutMs: options.timeoutMs ?? TOKEN_GENERATE_TIMEOUT_MS,
-        responsePredicate: (response) => (
-          response.event?.type === 'runtime'
-          && response.event.event?.type === 'tokenGenerated'
-        ),
+        responsePredicate: (response) => response.event?.event?.event?.type === 'generated',
         onIntermediateResponse: (response) => {
-          const event = response.event?.event;
-          if (event?.type === 'tokenGenerateApproval') {
-            options.onApproval?.(event.approval);
-          } else if (event?.type === 'tokenGenerateStart') {
+          const event = response.event?.event?.event;
+          if (event?.type === 'generateApproval') {
+            options.onApproval?.(event.method);
+          } else if (event?.type === 'generateStart') {
             options.onStart?.();
           }
         },
       },
     );
-    return message.event.event.token;
+    return expectEvent(message, 'runtime', 'token', 'generated').token;
   }
 
   async revokeToken(keyId, options = {}) {
@@ -436,10 +405,8 @@ export class Runtime {
         timeoutMs: options.timeoutMs ?? NETWORK_COMMAND_TIMEOUT_MS,
       },
     );
-    const event = message.event.event;
-
-    if (event.type !== 'tokenRevoked' || event.keyId !== keyId) {
-      throw new Error('Unexpected response while revoking runtime token');
+    if (expectEvent(message, 'runtime', 'token', 'revoked').keyId !== keyId) {
+      throw new Error('Unexpected response: another token');
     }
   }
 
@@ -450,7 +417,7 @@ export class Runtime {
   enableLogging(listener = defaultLogListener) {
     return this.transport.onEvent((message) => {
       if (message.event?.type === 'runtime' && message.event.event?.type === 'log') {
-        listener(message.event.event.data);
+        listener(message.event.event.log);
       }
     });
   }
@@ -461,7 +428,6 @@ export class Runtime {
 
   async disconnect() {
     await this.transport.disconnect();
-    this._host = null;
   }
 }
 
@@ -498,7 +464,7 @@ export class Host {
       Commands.hostFixtureCount(),
       this._resourceIdentifier,
     );
-    const count = countMessage.event.event.count;
+    const { count } = expectEvent(countMessage, 'host', 'fixture', 'count');
 
     const fixtures = [];
     for (let index = 0; index < count; index += 1) {
@@ -508,7 +474,7 @@ export class Host {
       );
       fixtures.push(new Fixture({
         transport: this.transport,
-        info: infoMessage.event.event.data,
+        info: expectEvent(infoMessage, 'host', 'fixture', 'info').info,
       }));
     }
 
@@ -520,54 +486,56 @@ export class Host {
     return this.fixtures();
   }
 
-  async networkScan(filters, options = {}) {
-    const message = await this.transport.sendCommand(
-      Commands.hostNetworkScan(filters),
+  /** The interfaces this host reaches networks through, as `{ interface }` (a `NetworkInterface`). */
+  async networkInterfaces() {
+    const countMessage = await this.transport.sendCommand(
+      Commands.hostNetworkInterfaceCount(),
       this._resourceIdentifier,
-      null,
-      {
-        timeoutMs: options.timeoutMs ?? NETWORK_COMMAND_TIMEOUT_MS,
-        responsePredicate: (response) => (
-          response.event?.type === 'host'
-          && response.event.event?.type === 'networkScanComplete'
-        ),
-        onIntermediateResponse: options.onIntermediateResponse,
-      },
     );
-    const event = message.event.event;
-
-    if (event.type !== 'networkScanComplete') {
-      throw new Error('Unexpected response while scanning networks');
+    const { count } = expectEvent(countMessage, 'host', 'network', 'interface', 'count');
+    const interfaces = [];
+    for (let index = 0; index < count; index += 1) {
+      const message = await this.transport.sendCommand(
+        Commands.hostNetworkInterfaceInfo(index),
+        this._resourceIdentifier,
+      );
+      interfaces.push(expectEvent(message, 'host', 'network', 'interface', 'info').info);
     }
-
-    return event.networks;
+    return interfaces;
   }
 
-  async networkJoin(network, credentials, options = {}) {
+  /** Scan networks matching `filters` through `networkInterface`. */
+  async networkScan(networkInterface, filters, options = {}) {
     const message = await this.transport.sendCommand(
-      Commands.hostNetworkJoin(network, credentials),
+      Commands.hostNetworkScan(networkInterface, filters),
       this._resourceIdentifier,
       null,
       {
         timeoutMs: options.timeoutMs ?? NETWORK_COMMAND_TIMEOUT_MS,
-        responsePredicate: (response) => (
-          response.event?.type === 'host'
-          && response.event.event?.type === 'networkJoinComplete'
-        ),
+        responsePredicate: (response) => response.event?.event?.event?.type === 'scanComplete',
         onIntermediateResponse: options.onIntermediateResponse,
       },
     );
-    const event = message.event.event;
+    return expectEvent(message, 'host', 'network', 'scanComplete').networks;
+  }
 
-    if (event.type !== 'networkJoinComplete') {
-      throw new Error('Unexpected response while joining network');
-    }
-
-    return event.network;
+  /** Join `network` through `networkInterface` and wait until the host has joined it. */
+  async networkJoin(networkInterface, network, credentials, options = {}) {
+    const message = await this.transport.sendCommand(
+      Commands.hostNetworkJoin(networkInterface, network, credentials),
+      this._resourceIdentifier,
+      null,
+      {
+        timeoutMs: options.timeoutMs ?? NETWORK_COMMAND_TIMEOUT_MS,
+        responsePredicate: (response) => response.event?.event?.event?.type === 'joinComplete',
+        onIntermediateResponse: options.onIntermediateResponse,
+      },
+    );
+    return expectEvent(message, 'host', 'network', 'joinComplete').network;
   }
 
   async wifiScan(options = {}) {
-    return this.networkScan([Network.wifi()], options);
+    return this.networkScan(NetworkInterface.Wifi, [Network.wifi()], options);
   }
 
   async wifiJoin(ssid, password = '', options = {}) {
@@ -575,8 +543,14 @@ export class Host {
     const credentials = password
       ? NetworkCredentials.wifiPassword(password)
       : NetworkCredentials.none();
-    return this.networkJoin(network, credentials, options);
+    return this.networkJoin(NetworkInterface.Wifi, network, credentials, options);
   }
+}
+
+async function showDisplay(resource, level, command) {
+  const message = await resource.transport.sendCommand(command, resource._resourceIdentifier);
+  const { configuration, flux } = expectEvent(message, level, 'display');
+  return { configuration, flux };
 }
 
 export class Fixture {
@@ -617,7 +591,7 @@ export class Fixture {
       Commands.fixtureSourceCount(),
       this._resourceIdentifier,
     );
-    const count = countMessage.event.event.count;
+    const { count } = expectEvent(countMessage, 'fixture', 'source', 'count');
 
     const sources = [];
     for (let index = 0; index < count; index += 1) {
@@ -627,7 +601,7 @@ export class Fixture {
       );
       sources.push(new Source({
         transport: this.transport,
-        info: infoMessage.event.event.data,
+        info: expectEvent(infoMessage, 'fixture', 'source', 'info').info,
         fixture: this,
       }));
     }
@@ -645,15 +619,12 @@ export class Fixture {
     return Promise.all(sources.map((source) => source.tensor()));
   }
 
+  /** Display a configuration at a target flux; returns the `{ configuration, flux }` shown. */
   async display(config, flux) {
     if (!this.transport || !this._resourceIdentifier) {
       return unreachableResource('display');
     }
-
-    await this.transport.sendCommand(
-      Commands.fixtureDisplay(config, normalizeFlux(flux)),
-      this._resourceIdentifier,
-    );
+    return showDisplay(this, 'fixture', Commands.fixtureDisplay(config, normalizeFlux(flux)));
   }
 
   async setCCT(kelvin, brightness = 1.0) {
@@ -708,7 +679,7 @@ export class Source {
       Commands.sourceEmitterCount(),
       this._resourceIdentifier,
     );
-    const count = countMessage.event.event.count;
+    const { count } = expectEvent(countMessage, 'source', 'emitter', 'count');
 
     const emitters = [];
     for (let index = 0; index < count; index += 1) {
@@ -734,7 +705,7 @@ export class Source {
 
       emitters.push(new Emitter({
         transport: this.transport,
-        info: infoMessage.event.event.data,
+        info: expectEvent(infoMessage, 'source', 'emitter', 'info').info,
         source: this,
       }));
     }
@@ -752,16 +723,14 @@ export class Source {
     return Promise.all(emitters.map((emitter) => emitter.tensor()));
   }
 
+  /** Display a configuration at a target flux; returns the `{ configuration, flux }` shown. */
   async display(config, flux) {
     if (!this.transport || !this._resourceIdentifier) {
       return unreachableResource('display');
     }
-
-    await this.transport.sendCommand(
-      Commands.sourceDisplay(config, normalizeFlux(flux)),
-      this._resourceIdentifier,
-    );
+    return showDisplay(this, 'source', Commands.sourceDisplay(config, normalizeFlux(flux)));
   }
+
 }
 
 export class Emitter {
@@ -778,7 +747,6 @@ export class Emitter {
     this.source = options.source ?? null;
     this._resourceIdentifier = options.info?.identifier ?? null;
     this._identifier = options.identifier ?? normalizeIdentifier(this._resourceIdentifier);
-    this._fluxRange = null;
     this._spectralData = options.spectralData ?? null;
   }
 
@@ -790,25 +758,12 @@ export class Emitter {
     return this.identifier();
   }
 
+  /** The relative flux the emitter supports, `{ min, max }`, from its info. */
   async fluxRange() {
-    if (this._fluxRange) {
-      return this._fluxRange;
-    }
-
-    if (!this.transport || !this._resourceIdentifier) {
+    if (!this.info) {
       return unreachableResource('fluxRange');
     }
-
-    const message = await this.transport.sendCommand(
-      Commands.emitterFluxRange(),
-      this._resourceIdentifier,
-    );
-
-    this._fluxRange = {
-      min: message.event.event.min.value,
-      max: message.event.event.max.value,
-    };
-    return this._fluxRange;
+    return { min: this.info.fluxRange.start.value, max: this.info.fluxRange.end.value };
   }
 
   async getFluxRange() {
@@ -824,7 +779,19 @@ export class Emitter {
       Commands.emitterFluxSet(normalizeFlux(value)),
       this._resourceIdentifier,
     );
-    return message.event.event.flux.value;
+    return expectEvent(message, 'emitter', 'fluxSet').flux.value;
+  }
+
+  /** The emitter's spectral data metadata, `{ identifier, domain: { start, end }, sampleCount }`. */
+  async spectralInfo() {
+    if (!this.transport || !this._resourceIdentifier) {
+      return unreachableResource('spectralInfo');
+    }
+    const message = await this.transport.sendCommand(
+      Commands.emitterSpectralDataInfo(),
+      this._resourceIdentifier,
+    );
+    return expectEvent(message, 'emitter', 'spectralData', 'info').info;
   }
 
   async spectralSampleCount() {
@@ -834,12 +801,7 @@ export class Emitter {
       }
       return unreachableResource('spectralSampleCount');
     }
-
-    const message = await this.transport.sendCommand(
-      Commands.emitterSpectralSampleCount(),
-      this._resourceIdentifier,
-    );
-    return message.event.event.event.count;
+    return (await this.spectralInfo()).sampleCount;
   }
 
   async getSpectralSampleCount() {
@@ -855,14 +817,8 @@ export class Emitter {
       };
     }
 
-    const message = await this.transport.sendCommand(
-      Commands.emitterSpectralDomain(),
-      this._resourceIdentifier,
-    );
-    return {
-      min: message.event.event.event.min,
-      max: message.event.event.event.max,
-    };
+    const { domain } = await this.spectralInfo();
+    return { min: domain.start, max: domain.end };
   }
 
   async getSpectralDomain() {
@@ -885,11 +841,11 @@ export class Emitter {
     while (offset < sampleCount) {
       const batchEnd = Math.min(offset + SPECTRAL_BATCH_SIZE, sampleCount);
       const message = await this.transport.sendCommand(
-        Commands.emitterSpectralSampleBatch(offset, batchEnd),
+        Commands.emitterSpectralDataSampleBatch(offset, batchEnd),
         this._resourceIdentifier,
       );
 
-      samples.push(...message.event.event.event.samples);
+      samples.push(...expectEvent(message, 'emitter', 'spectralData', 'sampleBatch').samples);
       offset = batchEnd;
 
       if (onProgress) {

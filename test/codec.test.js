@@ -8,12 +8,15 @@ import { frameBytes, unframeBytes, FrameAccumulator } from '../src/framing.js';
 import {
   Commands,
   ErrorType,
-  HostEvt,
   EventType,
   Network,
   NetworkCredentials,
+  NetworkInterface,
   SensorStream,
+  Subjects,
   WifiAuth,
+  isHostInfoCommand,
+  subjectMatches,
   buildCommandMessage,
   decodeConfigurationList,
   decodeMessage,
@@ -23,12 +26,13 @@ import {
   decodeSensorStreams,
   encodeSensorStreams,
   errorTypeName,
+  eventSubject,
 } from '../src/message.js';
 
 let passed = 0;
 let failed = 0;
 
-const INTERNAL_EVENT_SENSOR_DATA_VARIANT = 9;
+const INTERNAL_EVENT_SENSOR_DATA_VARIANT = 10;
 const SENSOR_DATA_EVENT_FDC1004_VARIANT = 0;
 
 function assert(condition, msg) {
@@ -74,14 +78,19 @@ function assertConfigurationListEq(actual, expected, message) {
   assert(equal, message);
 }
 
-function hostEventFrame(hostEventVariant, encodePayload) {
+const HOST_EVENT_NETWORK = 2;
+const NETWORK_EVENT_SCAN_COMPLETE = 2;
+
+function hostEventFrame(hostEventVariants, encodePayload) {
   const enc = new PostcardEncoder();
   enc.enumVariant(1); // Message::Event
   enc.uuid(uuidV4());
   enc.option(null, () => {});
   enc.option(null, () => {});
   enc.enumVariant(EventType.Host);
-  enc.enumVariant(hostEventVariant);
+  for (const variant of hostEventVariants) {
+    enc.enumVariant(variant);
+  }
   encodePayload?.(enc);
   return frameBytes(enc.result());
 }
@@ -206,76 +215,55 @@ function internalEventFrame(internalEventVariant, encodePayload) {
 {
   const cmdBytes = Commands.hostInfo();
   assert(cmdBytes instanceof Uint8Array, 'hostInfo returns Uint8Array');
-  // Command::Host = variant 1, HostCommand::Info = variant 0
-  assertEq(cmdBytes[0], 1, 'hostInfo: Command::Host variant');
-  assertEq(cmdBytes[1], 0, 'hostInfo: HostCommand::Info variant');
+  assertEq(Array.from(cmdBytes), [1, 0], 'hostInfo encodes as every firmware reads it');
+  assert(isHostInfoCommand(cmdBytes), 'isHostInfoCommand recognizes hostInfo');
+  assert(!isHostInfoCommand(Commands.runtimeHost()), 'isHostInfoCommand refuses other commands');
 }
 
 {
-  const cmdBytes = Commands.hostFixtureCount();
-  assertEq(cmdBytes[0], 1, 'hostFixtureCount: Command::Host variant');
-  assertEq(cmdBytes[1], 1, 'hostFixtureCount: HostCommand::FixtureCount variant');
+  assertEq(Array.from(Commands.hostFixtureCount()), [1, 1, 0], 'hostFixtureCount nests under Host.Fixture');
+  assertEq(Array.from(Commands.hostFixtureInfo(2)), [1, 1, 1, 2], 'hostFixtureInfo carries its index');
 }
 
 {
-  const cmdBytes = Commands.hostFixtureInfo(0);
-  assertEq(cmdBytes[0], 1, 'hostFixtureInfo(0): Command::Host variant');
-  assertEq(cmdBytes[1], 2, 'hostFixtureInfo(0): HostCommand::FixtureInfo variant');
-  assertEq(cmdBytes[2], 0, 'hostFixtureInfo(0): index=0');
+  const cmdBytes = Commands.hostNetworkScan(NetworkInterface.Wifi, [Network.wifi()]);
+  assertEq(Array.from(cmdBytes.slice(0, 5)), [1, 2, 1, 1, 1], 'hostNetworkScan names the interface, then one filter');
+  const description = describeCommand(cmdBytes);
+  assertEq(description.name, 'Host.Network.Scan', 'describeCommand names network scans');
+  assertEq(description.interface, 'Wifi', 'describeCommand names the scan interface');
+  assertEq(description.filterCount, 1, 'describeCommand counts scan filters');
 }
 
 {
-  const cmdBytes = Commands.hostNetworkScan([Network.wifi()]);
-  assertEq(cmdBytes[0], 1, 'hostNetworkScan: Command::Host variant');
-  assertEq(cmdBytes[1], 3, 'hostNetworkScan: HostCommand::NetworkScan variant');
-  assertEq(cmdBytes[2], 1, 'hostNetworkScan: one filter');
-  assertEq(cmdBytes[3], 0, 'hostNetworkScan: Network::Wifi variant');
+  let refused = false;
+  try {
+    Commands.hostNetworkScan(NetworkInterface.Wifi, Array.from({ length: 5 }, () => Network.wifi()));
+  } catch (error) {
+    refused = error instanceof RangeError;
+  }
+  assert(refused, 'hostNetworkScan refuses more filters than firmware holds');
 }
 
 {
   const cmdBytes = Commands.hostNetworkJoin(
+    NetworkInterface.Wifi,
     Network.wifi({ ssid: 'Studio WiFi' }),
     NetworkCredentials.wifiPassword('secret-pass'),
   );
   const description = describeCommand(cmdBytes);
-  assertEq(cmdBytes[0], 1, 'hostNetworkJoin: Command::Host variant');
-  assertEq(cmdBytes[1], 4, 'hostNetworkJoin: HostCommand::NetworkJoin variant');
-  assertEq(description.name, 'Host.NetworkJoin', 'describeCommand names network joins');
+  assertEq(Array.from(cmdBytes.slice(0, 4)), [1, 2, 2, 1], 'hostNetworkJoin names the interface');
+  assertEq(description.name, 'Host.Network.Join', 'describeCommand names network joins');
+  assertEq(description.subject, 'dev.enody.command.host.network.join', 'describeCommand gives the command subject');
   assertEq(description.network.network.ssid, 'Studio WiFi', 'describeCommand decodes WiFi SSID');
   assertEq(description.credentialsType, 1, 'describeCommand reports WiFi credentials');
   assertEq(description.passwordLength, 11, 'describeCommand reports password length');
+  assert(!JSON.stringify(description).includes('secret-pass'), 'describeCommand never includes the password');
 }
 
 {
-  const cmdBytes = Commands.emitterFluxSet({ value: 0.5 });
-  assertEq(cmdBytes[0], 6, 'emitterFluxSet: Command::Emitter variant');
-  assertEq(cmdBytes[1], 2, 'emitterFluxSet: EmitterCommand::FluxSet variant');
-  assertEq(cmdBytes[2], 0, 'emitterFluxSet: Flux::Relative variant');
-}
-
-{
-  const cmdBytes = Commands.fixtureDisplay(
-    { type: 1, kelvin: 4000.0 }, // Blackbody
-    { value: 0.8 }
-  );
-  assertEq(cmdBytes[0], 4, 'fixtureDisplay: Command::Fixture variant');
-  assertEq(cmdBytes[1], 1, 'fixtureDisplay: FixtureCommand::Display variant');
-  assertEq(cmdBytes[2], 1, 'fixtureDisplay: Configuration::Blackbody variant');
-}
-
-{
-  const cmdBytes = Commands.runtimeSettingGet('dev.enody.configuration-presets');
-  assertEq(cmdBytes[0], 2, 'runtimeSettingGet: Command::Runtime variant');
-  assertEq(cmdBytes[1], 4, 'runtimeSettingGet: RuntimeCommand::SettingGet variant');
-}
-
-{
-  const cmdBytes = Commands.runtimeSettingSet(
-    'dev.enody.configuration-presets',
-    new Uint8Array([0x01, 0x02, 0x03]),
-  );
-  assertEq(cmdBytes[0], 2, 'runtimeSettingSet: Command::Runtime variant');
-  assertEq(cmdBytes[1], 5, 'runtimeSettingSet: RuntimeCommand::SettingSet variant');
+  assertEq(Array.from(Commands.emitterFluxSet({ value: 0.5 }).slice(0, 3)), [6, 1, 0], 'emitterFluxSet is EmitterCommand::FluxSet');
+  assertEq(Array.from(Commands.fixtureDisplay({ type: 1, kelvin: 4000.0 }, { value: 0.8 }).slice(0, 3)), [4, 1, 1], 'fixtureDisplay leads with the configuration');
+  assertEq(Array.from(Commands.runtimeSettingGet('dev.enody.configuration-presets').slice(0, 3)), [2, 3, 0], 'runtimeSettingGet nests under Runtime.Setting');
 }
 
 {
@@ -283,16 +271,39 @@ function internalEventFrame(internalEventVariant, encodePayload) {
     'dev.enody.configuration-presets',
     new Uint8Array([0x01, 0x02, 0x03]),
   ));
-  assertEq(description.name, 'Runtime.SettingSet', 'describeCommand names runtime setting writes');
+  assertEq(description.name, 'Runtime.Setting.Set', 'describeCommand names runtime setting writes');
   assertEq(description.key, 'dev.enody.configuration-presets', 'describeCommand decodes setting key');
   assertEq(description.valueByteLength, 3, 'describeCommand reports setting value length');
 }
 
 {
-  const description = describeCommand(Commands.emitterSpectralSampleBatch(8, 24));
+  let refused = false;
+  try {
+    Commands.runtimeSettingSet('k', new Uint8Array(129));
+  } catch (error) {
+    refused = error instanceof RangeError;
+  }
+  assert(refused, 'runtimeSettingSet refuses a value firmware cannot hold');
+}
+
+{
+  const description = describeCommand(Commands.emitterSpectralDataSampleBatch(8, 24));
   assertEq(description.name, 'Emitter.SpectralData.SampleBatch', 'describeCommand names spectral batches');
   assertEq(description.start, 8, 'describeCommand decodes spectral batch start');
   assertEq(description.end, 24, 'describeCommand decodes spectral batch end');
+}
+
+{
+  const description = describeCommand(Commands.runtimeSubscriptionAdd(Subjects.internal));
+  assertEq(description.name, 'Runtime.Subscription.Add', 'describeCommand names subscriptions');
+  assertEq(description.filter, 'dev.enody.event.internal', 'describeCommand decodes the filter');
+}
+
+{
+  assert(subjectMatches('dev.enody.event.runtime.gesture.>', 'dev.enody.event.runtime.gesture.hold-end'), 'a final > matches one or more tokens');
+  assert(!subjectMatches('dev.enody.event.fixture.>', 'dev.enody.event.fixture'), 'a final > needs at least one token');
+  assert(subjectMatches('dev.enody.event.*.state', 'dev.enody.event.fixture.state'), '* matches one token');
+  assert(!subjectMatches('dev.enody.event.*', 'dev.enody.event.fixture.state'), '* matches only one token');
 }
 
 {
@@ -328,12 +339,12 @@ function internalEventFrame(internalEventVariant, encodePayload) {
     enc.f32(35.4);
     enc.f32(42.1);
   }));
-  const sensorEvent = message.event.event;
+  const { sensorData } = message.event;
   assertEq(message.event.type, 'internal', 'decodeMessage decodes internal event envelope');
-  assertEq(sensorEvent.type, 'sensorData', 'decodeMessage decodes SensorData internal event');
-  assertEq(sensorEvent.event.type, 'fdc1004', 'decodeMessage decodes FDC1004 sensor data');
-  assert(sensorEvent.event.samples.length === 3, 'FDC1004 event includes all samples');
-  assert(Math.abs(sensorEvent.event.samples.at(-1) - 42.1) < 0.01, 'FDC1004 samples decode as f32 values');
+  assertEq(sensorData.stream, SensorStream.FDC1004, 'decodeMessage decodes FDC1004 sensor data');
+  assert(sensorData.samples.length === 3, 'FDC1004 event includes all samples');
+  assert(Math.abs(sensorData.samples.at(-1) - 42.1) < 0.01, 'FDC1004 samples decode as f32 values');
+  assertEq(eventSubject(message.event), 'dev.enody.event.internal', 'sensor data has the internal subject');
 }
 
 {
@@ -341,7 +352,7 @@ function internalEventFrame(internalEventVariant, encodePayload) {
     enc.f32(15.5);
   }));
   assertEq(message.event.type, 'internal', 'unknown internal events retain generic internal envelope');
-  assert(!('event' in message.event), 'unknown internal events are not surfaced as named SDK events');
+  assert(!('sensorData' in message.event), 'unknown internal events are not surfaced as named SDK events');
 }
 
 {
@@ -354,23 +365,19 @@ function internalEventFrame(internalEventVariant, encodePayload) {
       auth: WifiAuth.Secured,
     }),
   ];
-  const message = decodeMessage(hostEventFrame(HostEvt.NetworkScanComplete, (enc) => {
+  const message = decodeMessage(hostEventFrame([HOST_EVENT_NETWORK, NETWORK_EVENT_SCAN_COMPLETE], (enc) => {
     encodeNetworkList(enc, networks);
   }));
-  const [network] = message.event.event.networks;
-  assertEq(message.event.event.type, 'networkScanComplete', 'decodeMessage decodes network scan completion');
+  const [network] = message.event.event.event.networks;
+  assertEq(message.event.event.event.type, 'scanComplete', 'decodeMessage decodes network scan completion');
+  assertEq(eventSubject(message.event), 'dev.enody.event.host.network.scan-complete', 'scan completion has its subject');
   assertEq(network.network.ssid, 'Studio WiFi', 'decodeNetwork decodes SSID');
   assertEq(network.network.rssi, -58, 'decodeNetwork decodes signed RSSI');
   assertEq(network.network.auth, WifiAuth.Secured, 'decodeNetwork decodes auth type');
 }
 
 {
-  const cmdBytes = Commands.emitterSpectralSampleBatch(0, 32);
-  assertEq(cmdBytes[0], 6, 'spectralBatch: Command::Emitter variant');
-  assertEq(cmdBytes[1], 3, 'spectralBatch: EmitterCommand::SpectralData variant');
-  assertEq(cmdBytes[2], 4, 'spectralBatch: SpectralDataCommand::SampleBatch variant');
-  assertEq(cmdBytes[3], 0, 'spectralBatch: start=0');
-  assertEq(cmdBytes[4], 32, 'spectralBatch: end=32');
+  assertEq(Array.from(Commands.emitterSpectralDataSampleBatch(0, 32)), [6, 2, 2, 0, 32], 'spectralBatch: Emitter.SpectralData.SampleBatch(0, 32)');
 }
 
 // --- Full message build ---
