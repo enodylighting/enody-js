@@ -15,6 +15,14 @@ const DEFAULT_BAUD_RATE = 115200;
 const DEFAULT_RESPONSE_TIMEOUT_MS = 2000;
 const LOG_PREFIX = '[enody-sdk]';
 
+function isMacOS() {
+  const platform = globalThis.navigator?.userAgentData?.platform
+    || globalThis.navigator?.platform
+    || globalThis.process?.platform
+    || '';
+  return /^(mac|darwin)/i.test(platform);
+}
+
 function normalizeLogger(logger) {
   if (logger === true) {
     return console;
@@ -199,14 +207,20 @@ export class EnodyTransport {
     });
     emitLog(this.logger, 'log', 'transport:connect:opened', summarizePort(this.port));
 
-    // Clear DTR/RTS to prevent ESP32-C6 from entering download mode.
-    // The Rust driver does the same initialization sequence.
     const signals = {
       dataTerminalReady: false,
       requestToSend: false,
     };
     emitLog(this.logger, 'log', 'transport:connect:set-signals', signals);
-    await this.port.setSignals(signals);
+    // macOS opens a tty with RTS and DTR set, and the ESP32-C6 USB Serial/JTAG resets the chip
+    // while RTS is set and DTR is clear (esptool's USBJTAGSerialReset). Clearing RTS first
+    // passes through DTR alone, which does not reset.
+    if (isMacOS()) {
+      await this.port.setSignals({ requestToSend: false });
+      await this.port.setSignals({ dataTerminalReady: false });
+    } else {
+      await this.port.setSignals(signals);
+    }
 
     // Small delay matching the Rust driver's 100ms settle time.
     await new Promise(r => setTimeout(r, 100));

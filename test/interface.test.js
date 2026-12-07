@@ -324,6 +324,77 @@ function spectralMeasurementsFromJson(spectralDataJson) {
   assert(message.event.event.networks[0].network.ssid === 'Studio WiFi', 'Transport resolves with scan completion');
 }
 
+// --- Transport clears RTS before DTR on macOS only ---
+{
+  function signalPort(calls) {
+    return {
+      async open() {
+        calls.push('open');
+      },
+      async setSignals(signals) {
+        calls.push(JSON.stringify(signals));
+      },
+      async close() {
+        calls.push('close');
+      },
+      writable: {
+        getWriter: () => ({ write: async () => {}, releaseLock() {} }),
+      },
+      readable: {
+        getReader() {
+          let finish = null;
+          return {
+            read: () => new Promise((resolve) => {
+              finish = resolve;
+            }),
+            cancel: async () => finish?.({ value: undefined, done: true }),
+            releaseLock() {},
+          };
+        },
+      },
+      getInfo: () => ({ usbVendorId: 0x303a, usbProductId: 0x1001 }),
+    };
+  }
+
+  async function openingSignals(navigator) {
+    const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    Object.defineProperty(globalThis, 'navigator', { value: navigator, configurable: true });
+    try {
+      const calls = [];
+      const transport = new EnodyTransport();
+      await transport.connect(signalPort(calls));
+      await transport.disconnect();
+      return calls.join(' ');
+    } finally {
+      if (descriptor) {
+        Object.defineProperty(globalThis, 'navigator', descriptor);
+      } else {
+        delete globalThis.navigator;
+      }
+    }
+  }
+
+  const bothAtOnce = 'open {"dataTerminalReady":false,"requestToSend":false} close';
+  assert(
+    await openingSignals({ userAgentData: { platform: 'macOS' }, platform: 'MacIntel' })
+      === 'open {"requestToSend":false} {"dataTerminalReady":false} close',
+    'Transport clears RTS, then DTR, when Chromium reports macOS',
+  );
+  assert(
+    await openingSignals({ platform: 'MacIntel' })
+      === 'open {"requestToSend":false} {"dataTerminalReady":false} close',
+    'Transport clears RTS, then DTR, when navigator.platform names a Mac',
+  );
+  assert(
+    await openingSignals({ userAgentData: { platform: 'Windows' }, platform: 'Win32' }) === bothAtOnce,
+    'Transport clears DTR and RTS in one call on Windows',
+  );
+  assert(
+    await openingSignals({ platform: 'Linux x86_64' }) === bothAtOnce,
+    'Transport clears DTR and RTS in one call on Linux',
+  );
+}
+
 // --- Runtime configuration presets ---
 {
   const expectedPresets = [
