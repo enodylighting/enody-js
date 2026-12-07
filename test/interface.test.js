@@ -15,6 +15,7 @@ import {
   Network,
   NetworkCredentials,
   NetworkInterface,
+  OutdatedError,
   Runtime,
   SENSOR_DATA_STREAMS_KEY,
   SensorStream,
@@ -40,9 +41,10 @@ import {
   encodeNetworkList,
   encodeSensorStreams,
 } from '../src/message.js';
-import { frameBytes } from '../src/framing.js';
+import { frameBytes, unframeBytes } from '../src/framing.js';
 import { PostcardDecoder, PostcardEncoder, uuidFromString, uuidToString, uuidV4 } from '../src/postcard.js';
 
+const HOST_EVENT_INFO = 0;
 const HOST_EVENT_NETWORK = 2;
 const NETWORK_EVENT_SCAN_START = 1;
 const NETWORK_EVENT_SCAN_COMPLETE = 2;
@@ -104,6 +106,15 @@ function hostEventFrame(context, hostEventVariants, encodePayload) {
   return frameBytes(enc.result());
 }
 
+function hostInfoFrame(context, version, hostId = uuidV4()) {
+  return hostEventFrame(context, [HOST_EVENT_INFO], (enc) => {
+    enc.u8(version.major);
+    enc.u8(version.minor);
+    enc.u16(version.patch);
+    enc.uuid(hostId);
+  });
+}
+
 // A decoded response whose event is `types` deep (`'runtime', 'setting', 'get'`), holding `payload`.
 function response(types, payload = {}, resource = null) {
   let event = { type: types[types.length - 1], ...payload };
@@ -116,6 +127,56 @@ function response(types, payload = {}, resource = null) {
 const startsWith = (bytes, prefix) => prefix.every((byte, index) => bytes[index] === byte);
 
 const HOST_INFO = { identifier: uuidFromString('12345678-1234-1234-1234-123456789abc'), version: new Version(0, 3, 0) };
+
+// A serial port that answers each command frame through `answer(commandBytes, identifier)`, which
+// returns response frames, and records the commands it was sent.
+function devicePort(answer) {
+  const sent = [];
+  const queue = [];
+  let wake = null;
+  const port = {
+    sent,
+    async open() {},
+    async setSignals() {},
+    async close() {},
+    getInfo: () => ({ usbVendorId: 0x303a, usbProductId: 0x1001 }),
+    writable: {
+      getWriter: () => ({
+        async write(frame) {
+          const dec = new PostcardDecoder(unframeBytes(frame));
+          dec.enumVariant();
+          const identifier = dec.uuid();
+          dec.option((d) => d.uuid());
+          dec.option((d) => d.uuid());
+          const commandBytes = dec.data.slice(dec.pos);
+          sent.push(Array.from(commandBytes));
+          queue.push(...answer(commandBytes, identifier));
+          wake?.();
+        },
+        releaseLock() {},
+      }),
+    },
+    readable: {
+      getReader() {
+        let closed = false;
+        return {
+          async read() {
+            while (queue.length === 0 && !closed) {
+              await new Promise((resolve) => { wake = resolve; });
+            }
+            return closed ? { value: undefined, done: true } : { value: queue.shift(), done: false };
+          },
+          async cancel() {
+            closed = true;
+            wake?.();
+          },
+          releaseLock() {},
+        };
+      },
+    },
+  };
+  return port;
+}
 
 const fixtureJson = sampleFixtureJson();
 
@@ -219,6 +280,64 @@ function spectralMeasurementsFromJson(spectralDataJson) {
   assert(runtime.versionString === '0.3.0', 'Runtime.version is the host version');
 }
 
+// --- An outdated host is sent nothing but Host Info ---
+{
+  const port = devicePort((commandBytes, identifier) => (
+    startsWith(commandBytes, [1, 0]) ? [hostInfoFrame(identifier, new Version(0, 2, 5))] : []
+  ));
+  const runtime = await Runtime.connect(port);
+  assert(runtime.versionString === '0.2.5', 'Runtime.connect reaches a 0.2.5 host');
+
+  let refusal = null;
+  try {
+    await runtime.configurationPresets();
+  } catch (error) {
+    refusal = error;
+  }
+  assert(refusal instanceof OutdatedError, 'A command to a 0.2.5 host fails with OutdatedError');
+  assert(refusal?.version?.toString() === '0.2.5', 'OutdatedError carries the host version');
+  assert(
+    port.sent.length === 1 && startsWith(port.sent[0], [1, 0]),
+    `Only Host Info reaches a 0.2.5 host (${JSON.stringify(port.sent)})`,
+  );
+  await runtime.disconnect();
+}
+
+// --- A transport asks Host Info before the first other command, once ---
+{
+  let hostInfoCount = 0;
+  const port = devicePort((commandBytes, identifier) => {
+    if (startsWith(commandBytes, [1, 0])) {
+      hostInfoCount++;
+      return [hostInfoFrame(identifier, new Version(0, 3, 0))];
+    }
+    if (startsWith(commandBytes, [4, 3])) {
+      const enc = new PostcardEncoder();
+      enc.enumVariant(1);
+      enc.uuid(uuidV4());
+      enc.option(identifier, (encoder, uuid) => encoder.uuid(uuid));
+      enc.option(null);
+      enc.enumVariant(EventType.Fixture);
+      enc.enumVariant(3);
+      enc.enumVariant(1);
+      enc.f32(2700);
+      enc.enumVariant(0);
+      enc.f32(0.5);
+      return [frameBytes(enc.result())];
+    }
+    return [];
+  });
+  const transport = new EnodyTransport();
+  await transport.connect(port);
+  const first = await transport.sendCommand(Commands.fixtureState());
+  await transport.sendCommand(Commands.fixtureState());
+  assert(first.event.event.state.configuration.kelvin === 2700, 'A gated command reaches a 0.3.0 host');
+  assert(hostInfoCount === 1, `The transport asks Host Info once per connection (${hostInfoCount})`);
+  assert(startsWith(port.sent[0], [1, 0]), 'Host Info goes before the first other command');
+  await transport.disconnect();
+  assert(transport.hostVersion === null, 'A disconnected transport forgets the host version');
+}
+
 // --- Host WiFi setup helpers ---
 {
   const networks = [
@@ -272,6 +391,7 @@ function spectralMeasurementsFromJson(spectralDataJson) {
   const transport = new EnodyTransport();
   transport.port = {};
   transport.writer = { write: async () => {} };
+  transport.hostVersion = new Version(0, 3, 0);
 
   const networks = [Network.wifi({ ssid: 'Studio WiFi', auth: WifiAuth.Secured })];
   const pending = transport.sendCommand(
@@ -283,6 +403,7 @@ function spectralMeasurementsFromJson(spectralDataJson) {
       responsePredicate: (message) => message.event?.event?.event?.type === 'scanComplete',
     },
   );
+  await new Promise((resolve) => setTimeout(resolve, 0));
 
   const [contextId] = transport.pendingRequests.keys();
   const context = uuidFromString(contextId);

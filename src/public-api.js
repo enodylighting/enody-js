@@ -13,7 +13,7 @@ export {
   CONFIGURATION_PRESETS_KEY,
 } from './device.js';
 export { Chromaticity, XYZ, SpectralData, SpectralSample } from './colorimetry.js';
-export { EnodyTransport, EP01_USB_FILTER } from './transport.js';
+export { EnodyTransport, EP01_USB_FILTER, OutdatedError } from './transport.js';
 export {
   Commands,
   Configuration,

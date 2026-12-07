@@ -6,7 +6,14 @@
  */
 
 import { FrameAccumulator } from './framing.js';
-import { buildCommandMessage, decodeMessage, describeCommand } from './message.js';
+import {
+  Commands,
+  FIRMWARE_VERSION_MIN,
+  buildCommandMessage,
+  decodeMessage,
+  describeCommand,
+  isHostInfoCommand,
+} from './message.js';
 import { uuidToString } from './postcard.js';
 import { getDefaultSerialProvider } from './serial-provider-registry.js';
 
@@ -138,6 +145,22 @@ function summarizeMessage(message, frameData = null) {
   };
 }
 
+/** The host runs firmware older than `FIRMWARE_VERSION_MIN`, which answers no command but Host Info. */
+export class OutdatedError extends Error {
+  constructor(version) {
+    super(`Firmware ${version} is older than ${FIRMWARE_VERSION_MIN}, which this SDK needs. Update it first.`);
+    this.name = 'OutdatedError';
+    this.version = version;
+  }
+}
+
+function hostInfoOf(message) {
+  if (message.event?.type !== 'host' || message.event.event?.type !== 'info') {
+    throw new Error('Unexpected response to Host Info');
+  }
+  return message.event.event.info;
+}
+
 function resolveSerialProvider(serialOverride) {
   if (serialOverride) {
     return serialOverride;
@@ -159,6 +182,7 @@ export class EnodyTransport {
     this.accumulator = new FrameAccumulator();
     this.pendingRequests = new Map(); // uuid string -> { resolve, reject, timer }
     this.eventListeners = [];
+    this.hostVersion = null;
     this._readLoopRunning = false;
     this._closing = false;
     this.serial = resolveSerialProvider(options.serial);
@@ -171,6 +195,7 @@ export class EnodyTransport {
   /** Request a WebSerial port and open connection to an EP01 device. */
   async connect(existingPort = null, options = {}) {
     if (this.port) throw new Error('Already connected');
+    this.hostVersion = null;
 
     const baudRate = options.baudRate ?? this.baudRate;
     emitLog(this.logger, 'log', 'transport:connect:start', {
@@ -269,6 +294,7 @@ export class EnodyTransport {
     } catch (e) { /* ignore */ }
 
     this.port = null;
+    this.hostVersion = null;
     this._closing = false;
     emitLog(this.logger, 'log', 'transport:disconnect:complete');
   }
@@ -287,6 +313,10 @@ export class EnodyTransport {
 
   /**
    * Send a command and wait for a correlated response.
+   *
+   * Older firmware numbers its commands differently and would misread them, so every command but
+   * Host Info waits until the host has said it runs `FIRMWARE_VERSION_MIN` or newer, and fails
+   * with `OutdatedError` otherwise.
    * @param {Uint8Array} commandBytes - Encoded command (from Commands.*)
    * @param {Uint8Array|null} resource - 16-byte UUID of target resource, or null
    * @param {Uint8Array|null} context - 16-byte UUID of parent command, or null
@@ -296,6 +326,26 @@ export class EnodyTransport {
   async sendCommand(commandBytes, resource = null, context = null, options = {}) {
     if (!this.connected) throw new Error('Not connected');
 
+    if (!isHostInfoCommand(commandBytes)) {
+      await this._supported();
+      return this._exchange(commandBytes, resource, context, options);
+    }
+    const message = await this._exchange(commandBytes, resource, context, options);
+    this.hostVersion = hostInfoOf(message).version;
+    return message;
+  }
+
+  /** Fails with `OutdatedError` unless the host runs firmware this SDK speaks to. Asks once per connection. */
+  async _supported() {
+    if (this.hostVersion === null) {
+      await this.sendCommand(Commands.hostInfo());
+    }
+    if (this.hostVersion.compare(FIRMWARE_VERSION_MIN) < 0) {
+      throw new OutdatedError(this.hostVersion);
+    }
+  }
+
+  async _exchange(commandBytes, resource, context, options) {
     const { identifier, data } = buildCommandMessage(commandBytes, resource, context);
     const idStr = uuidToString(identifier);
     const command = describeCommand(commandBytes);
