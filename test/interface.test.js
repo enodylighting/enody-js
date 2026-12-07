@@ -21,6 +21,7 @@ import {
   SensorStream,
   Source,
   SpectralData,
+  Subjects,
   UpdateTarget,
   Version,
   WifiAuth,
@@ -419,6 +420,53 @@ function spectralMeasurementsFromJson(spectralDataJson) {
   const message = await pending;
   assert(!transport.pendingRequests.has(contextId), 'Transport clears WiFi scan after complete event');
   assert(message.event.event.event.networks[0].network.ssid === 'Studio WiFi', 'Transport resolves with scan completion');
+}
+
+// --- Subscriptions ---
+{
+  const sent = [];
+  const runtime = new Runtime({
+    connected: true,
+    async sendCommand(commandBytes) {
+      sent.push(Array.from(commandBytes));
+      if (startsWith(commandBytes, [2, 5, 0])) return response(['runtime', 'subscription', 'count'], { count: 2 });
+      if (startsWith(commandBytes, [2, 5, 1])) {
+        const filter = commandBytes[3] === 0 ? Subjects.fixtureState : Subjects.internal;
+        return response(['runtime', 'subscription', 'info'], { filter });
+      }
+      if (startsWith(commandBytes, [2, 5, 2])) return response(['runtime', 'subscription', 'add'], { filter: Subjects.internal });
+      if (startsWith(commandBytes, [2, 5, 3])) return response(['runtime', 'subscription', 'remove'], { filter: Subjects.internal });
+      if (startsWith(commandBytes, [2, 5, 4])) return response(['runtime', 'subscription', 'clear']);
+      throw new Error(`Unexpected command ${Array.from(commandBytes).join(',')}`);
+    },
+  }, HOST_INFO);
+
+  await runtime.unsubscribeAll();
+  await runtime.subscribe(Subjects.internal);
+  const filters = await runtime.subscriptions();
+  await runtime.unsubscribe(Subjects.internal);
+  assert(
+    JSON.stringify(filters) === JSON.stringify([Subjects.fixtureState, Subjects.internal]),
+    'Runtime.subscriptions reads every filter in order',
+  );
+  assert(
+    JSON.stringify(sent.map((bytes) => bytes.slice(0, 3))) === JSON.stringify([[2, 5, 4], [2, 5, 2], [2, 5, 0], [2, 5, 1], [2, 5, 1], [2, 5, 3]]),
+    'Runtime subscription methods send Clear, Add, Count, Info, Info, Remove',
+  );
+
+  let wrongAnswer = null;
+  const confused = new Runtime({
+    connected: true,
+    async sendCommand() {
+      return response(['runtime', 'subscription', 'remove'], { filter: Subjects.internal });
+    },
+  }, HOST_INFO);
+  try {
+    await confused.subscribe(Subjects.internal);
+  } catch (error) {
+    wrongAnswer = error;
+  }
+  assert(/Unexpected response/.test(wrongAnswer?.message), 'Runtime.subscribe refuses an answer to another command');
 }
 
 // --- Emitters read flux range from info and spectral data in batches ---

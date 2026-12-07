@@ -410,6 +410,42 @@ export class Runtime {
     }
   }
 
+  /**
+   * Subscribe this connection to events matching `filter`, a subject pattern such as
+   * `Subjects.fixtureState`. They arrive through `onEvent` with no context. Over USB a
+   * subscription lasts until it is removed or the fixture restarts, so a USB client starts with
+   * `unsubscribeAll`. Firmware refuses a filter that matches nothing it pushes with `Unsupported`,
+   * and one it has no room for with `Busy`.
+   */
+  async subscribe(filter) {
+    const message = await this.transport.sendCommand(Commands.runtimeSubscriptionAdd(filter));
+    expectEvent(message, 'runtime', 'subscription', 'add');
+  }
+
+  /** Unsubscribe this connection from `filter`, if it was subscribed. */
+  async unsubscribe(filter) {
+    const message = await this.transport.sendCommand(Commands.runtimeSubscriptionRemove(filter));
+    expectEvent(message, 'runtime', 'subscription', 'remove');
+  }
+
+  /** Unsubscribe this connection from every filter. */
+  async unsubscribeAll() {
+    const message = await this.transport.sendCommand(Commands.runtimeSubscriptionClear());
+    expectEvent(message, 'runtime', 'subscription', 'clear');
+  }
+
+  /** This connection's subscribed filters, oldest first. */
+  async subscriptions() {
+    const countMessage = await this.transport.sendCommand(Commands.runtimeSubscriptionCount());
+    const { count } = expectEvent(countMessage, 'runtime', 'subscription', 'count');
+    const filters = [];
+    for (let index = 0; index < count; index += 1) {
+      const message = await this.transport.sendCommand(Commands.runtimeSubscriptionInfo(index));
+      filters.push(expectEvent(message, 'runtime', 'subscription', 'info').filter);
+    }
+    return filters;
+  }
+
   isConnected() {
     return this.transport.connected;
   }
