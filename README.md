@@ -182,12 +182,16 @@ optimizer.step();
 import { UpdateTarget } from '@enody/enody';
 
 const [target] = await UpdateTarget.discover();
-const versions = await target.availableFirmware();
+const version = await target.recommendedFirmware();
 
-await target.updateDevice(versions[0], {
-  onLog: console.log,
-});
+if (version) {
+  await target.updateDevice(version, {
+    onLog: console.log,
+  });
+}
 ```
+
+`recommendedFirmware()` is the newest offered version when it is newer than the host runs, and null otherwise. `availableFirmware()` lists every offered version, newest first, and `updateDevice()` writes any of them.
 
 The updater reads the versions `https://api.enody.lighting` offers each host and writes a version's `recover` install through the ROM bootloader. It downloads every region and checks its length and SHA-256 against the offer before it writes anything, then waits for the host to come back running that version. To use a stand-in for the API, such as a local proxy:
 

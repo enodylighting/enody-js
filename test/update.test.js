@@ -425,5 +425,47 @@ function flashed(sessions) {
   assert(!(await empty.target.updateAvailable()), 'An empty offer has no update');
 }
 
+// An offer of `versions`, each with one app region, and the region bytes.
+function offerOf(versions) {
+  const href = (version) => `${OFFER_PATH}/${version}/regions/0x20000`;
+  const app = (version) => `app-${version}`;
+  return {
+    [OFFER_PATH]: {
+      versions: versions.map((version) => ({
+        version,
+        installs: [{
+          method: 'recover',
+          regions: [{ name: 'app', offset: 0x20000, length: app(version).length, sha256: sha256(app(version)), href: href(version) }],
+        }],
+      })),
+    },
+    ...Object.fromEntries(versions.map((version) => [href(version), app(version)])),
+  };
+}
+
+// --- The recommended version never takes a host back ---
+{
+  const routes = offerOf(['0.3.0', '0.3.1', '0.2.5']);
+  const recommended = (current) => updateTarget(current, routes).target.recommendedFirmware();
+
+  assert(await recommended('0.3.0') === '0.3.1', 'The newest offered version is recommended to a host below it');
+  assert(await recommended('0.2.3') === '0.3.1', 'The newest offered version is recommended to a host on older firmware');
+  assert(await recommended('0.3.1') === null, 'Nothing is recommended to a host on the newest offered version');
+  assert(await recommended('0.3.97') === null, 'Nothing is recommended to a host past every offered version');
+  assert(await updateTarget(null, routes).target.recommendedFirmware() === '0.3.1', 'A host of unknown version is recommended the newest offered version');
+  assert(await updateTarget('0.2.3', offerOf([])).target.recommendedFirmware() === null, 'Nothing is recommended from an empty offer');
+}
+
+// --- Any offered version can be asked for ---
+{
+  const { sessions, update } = updateTarget('0.3.97', offerOf(['0.3.0', '0.3.1', '0.2.5']));
+  await update('0.3.0');
+
+  assert(
+    JSON.stringify(flashed(sessions)) === JSON.stringify([[[0x20000, 'app-0.3.0']]]),
+    'An offered version older than the host runs is written when asked for',
+  );
+}
+
 console.log(`\nResults: ${passed} passed, ${failed} failed`);
 if (failed > 0) process.exit(1);

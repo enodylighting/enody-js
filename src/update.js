@@ -467,10 +467,19 @@ export class UpdateTarget {
     return newestFirst(await this.firmwareVersions()).map(({ entry }) => entry.version);
   }
 
-  async updateAvailable() {
+  /**
+   * The newest offered version when it is newer than the host runs, or null,
+   * so that an update taken by default never takes a host back to older
+   * firmware or writes the version it runs again.
+   */
+  async recommendedFirmware() {
+    const [newest] = newestFirst(await this.firmwareVersions());
     const current = runningVersion(this.version());
-    return newestFirst(await this.firmwareVersions())
-      .some(({ version }) => version.compare(current) > 0);
+    return newest && newest.version.compare(current) > 0 ? newest.entry.version : null;
+  }
+
+  async updateAvailable() {
+    return (await this.recommendedFirmware()) !== null;
   }
 
   async _get(href, accept, signal = null) {
