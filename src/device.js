@@ -265,10 +265,10 @@ export class Runtime {
     }
   }
 
-  constructor(transport, hostInfo) {
+  constructor(transport, hostInfo = null) {
     this.transport = transport;
     this._info = hostInfo;
-    this._host = new Host(this.transport, hostInfo);
+    this._host = hostInfo ? new Host(this.transport, hostInfo) : null;
   }
 
   identifier() {
@@ -285,7 +285,8 @@ export class Runtime {
 
   async host() {
     if (!this._host) {
-      this._host = new Host(this.transport, await askHostInfo(this.transport));
+      this._info = await askHostInfo(this.transport);
+      this._host = new Host(this.transport, this._info);
     }
     return this._host;
   }

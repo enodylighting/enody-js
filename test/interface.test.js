@@ -282,6 +282,23 @@ function spectralMeasurementsFromJson(spectralDataJson) {
   assert(runtime.versionString === '0.3.0', 'Runtime.version is the host version');
 }
 
+// --- A runtime made from a transport alone asks Host Info when its host is asked for ---
+{
+  const port = devicePort((commandBytes, identifier) => (
+    startsWith(commandBytes, [1, 0]) ? [hostInfoFrame(identifier, new Version(0, 3, 0))] : []
+  ));
+  const transport = new EnodyTransport();
+  await transport.connect(port);
+  const runtime = new Runtime(transport);
+  assert(runtime.version() === null && port.sent.length === 0, 'A runtime made from a transport sends nothing until asked');
+  const host = await runtime.host();
+  await runtime.host();
+  assert(host.versionString === '0.3.0', 'Runtime.host asks the host it was not given');
+  assert(runtime.versionString === '0.3.0', 'Runtime.version is the host version once asked');
+  assert(port.sent.length === 1 && startsWith(port.sent[0], [1, 0]), 'Runtime.host asks Host Info once');
+  await transport.disconnect();
+}
+
 // --- An outdated host is sent nothing but Host Info ---
 {
   const port = devicePort((commandBytes, identifier) => (
