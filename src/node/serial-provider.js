@@ -68,11 +68,15 @@ class NodeSerialWriter {
   releaseLock() {}
 }
 
-class NodeSerialPortAdapter {
+// Ports open with DTR and RTS raised.
+const LINES_AT_OPEN = Object.freeze({ dtr: true, rts: true });
+
+export class NodeSerialPortAdapter {
   constructor(info) {
     this.info = info;
     this.path = info.path;
     this._port = null;
+    this._lines = LINES_AT_OPEN;
     this._readQueue = [];
     this._pendingReads = [];
     this._closed = true;
@@ -147,6 +151,7 @@ class NodeSerialPortAdapter {
     });
 
     this._port = port;
+    this._lines = LINES_AT_OPEN;
   }
 
   async close() {
@@ -174,11 +179,14 @@ class NodeSerialPortAdapter {
       throw new Error('Serial port is not open');
     }
 
+    // node-serialport's set() writes DTR and RTS together, and WebSerial's setSignals()
+    // leaves a line it is not given as it was.
+    const lines = {
+      dtr: signals.dataTerminalReady ?? this._lines.dtr,
+      rts: signals.requestToSend ?? this._lines.rts,
+    };
     await new Promise((resolve, reject) => {
-      this._port.set({
-        dtr: signals.dataTerminalReady,
-        rts: signals.requestToSend,
-      }, (error) => {
+      this._port.set(lines, (error) => {
         if (error) {
           reject(error);
           return;
@@ -186,6 +194,7 @@ class NodeSerialPortAdapter {
         resolve();
       });
     });
+    this._lines = lines;
   }
 
   async read() {

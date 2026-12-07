@@ -26,6 +26,8 @@ import {
   sampleFixtureJson,
   sampleSource,
 } from '../src/index.js';
+import { NodeSerialPortAdapter } from '../src/node/serial-provider.js';
+import { Transport, UsbJtagSerialReset } from 'esptool-js/bundle.js';
 import {
   EventType,
   HostEvt,
@@ -393,6 +395,21 @@ function spectralMeasurementsFromJson(spectralDataJson) {
     await openingSignals({ platform: 'Linux x86_64' }) === bothAtOnce,
     'Transport clears DTR and RTS in one call on Linux',
   );
+}
+
+// --- Node adapter walks esptool's USB-JTAG reset as WebSerial does ---
+{
+  const lines = [];
+  const adapter = new NodeSerialPortAdapter({ path: '/dev/cu.test' });
+  adapter._port = {
+    set(flags, callback) {
+      lines.push(`${Number(flags.dtr)}${Number(flags.rts)}`);
+      callback(null);
+    },
+  };
+  await new UsbJtagSerialReset(new Transport(adapter)).reset();
+  const walk = lines.filter((state, index) => state !== lines[index - 1]).join(' ');
+  assert(walk === '10 00 10 11 01 00', `Node adapter keeps the line setSignals is not given (DTR RTS: ${walk})`);
 }
 
 // --- Runtime configuration presets ---
