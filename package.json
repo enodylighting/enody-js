@@ -36,7 +36,7 @@
     "access": "public"
   },
   "scripts": {
-    "test": "node test/codec.test.js && node test/reference.test.js && node test/interface.test.js && node test/optimizer.test.js && node test/update-flasher.test.js",
+    "test": "node test/codec.test.js && node test/reference.test.js && node test/interface.test.js && node test/optimizer.test.js && node test/update-flasher.test.js && node test/update.test.js",
     "test:hil": "node test/hil.test.js"
   },
   "keywords": [

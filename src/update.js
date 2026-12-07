@@ -319,6 +319,7 @@ export class UpdateTarget {
       path: runtime.transport.port?.path,
       serial: runtime.transport.serial,
       flasherFactory: options.flasherFactory,
+      runtimeFactory: options.runtimeFactory,
     });
   }
 
@@ -341,6 +342,7 @@ export class UpdateTarget {
       path: options.path ?? port?.path,
       serial: environment.serial,
       flasherFactory: options.flasherFactory,
+      runtimeFactory: options.runtimeFactory,
       hostIdentifier: options.hostIdentifier,
       hostVersion: options.hostVersion ?? null,
     });
@@ -359,6 +361,7 @@ export class UpdateTarget {
     this.serial = options.serial ?? null;
     this.flasherFactory = options.flasherFactory
       ?? ((port, flasherOptions) => new ESPFlasher(port, flasherOptions));
+    this.runtimeFactory = options.runtimeFactory ?? ((port) => Runtime.connect(port));
     this._manifest = null;
   }
 
@@ -879,6 +882,7 @@ export class UpdateTarget {
     while (Date.now() < deadline) {
       throwIfAborted(options.signal);
       attempt += 1;
+      let runtime = null;
       try {
         await this.refreshPort({
           onLog: options.onLog,
@@ -892,7 +896,7 @@ export class UpdateTarget {
           port: summarizePort(this.port),
         });
 
-        const runtime = await Runtime.connect(this.port);
+        runtime = await this.runtimeFactory(this.port);
         throwIfAborted(options.signal);
         const host = await runtime.host();
         throwIfAborted(options.signal);
@@ -920,8 +924,6 @@ export class UpdateTarget {
           });
           return host;
         }
-
-        await runtime.disconnect();
       } catch (error) {
         // The device may still be rebooting or re-enumerating.
         diagnosticLog(options.onLog, 'verify:attempt:failed', {
@@ -931,6 +933,7 @@ export class UpdateTarget {
         });
       }
 
+      await runtime?.disconnect();
       await wait(intervalMs, options.signal);
     }
 
