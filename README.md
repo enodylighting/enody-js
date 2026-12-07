@@ -72,6 +72,27 @@ await fixture.display(
 When multiple serial devices are present in Node, set `ENODY_PORT` to target a
 specific port path.
 
+### Firmware versions
+
+The SDK speaks the protocol of firmware 0.3.0 and later. Older firmware numbers
+its commands differently, so a connection asks Host Info first, which every
+version answers the same way, and sends nothing else to a host below 0.3.0:
+every other command fails with `OutdatedError`, whose `version` is the version
+the host runs. `runtime.version()` tells such a host apart before anything else
+is sent; update it with `UpdateTarget` (below).
+
+```js
+import { FIRMWARE_VERSION_MIN, UpdateTarget } from '@enody/enody';
+
+if (runtime.version().compare(FIRMWARE_VERSION_MIN) < 0) {
+  const target = await UpdateTarget.fromRuntime(runtime);
+  const version = await target.recommendedFirmware();
+  if (version) {
+    await target.updateDevice(version);
+  }
+}
+```
+
 ### Control a fixture
 
 ```js
@@ -89,6 +110,35 @@ Convenience helpers are also available:
 await fixtures[0].setCCT(4000, 0.8);
 await fixtures[0].setChromaticity(0.3127, 0.3290, 0.8);
 await fixtures[0].setManual(1.0);
+```
+
+Fixtures and sources report their target state and run timed transitions. A
+transition resolves with the state it ended in once the fixture reports its
+end:
+
+```js
+import { Configuration, Flux, Transition } from '@enody/enody';
+
+const state = await fixtures[0].state();
+await fixtures[0].transition(Transition.linear(
+  { configuration: Configuration.blackbody(2700), flux: Flux.relative(0.4) },
+  1500,
+));
+```
+
+### Subscribe to events
+
+Firmware pushes fixture state, touch gestures and, over USB, internal events to
+a connection that subscribes to them with a subject filter. Pushed events reach
+`runtime.onEvent` with no context. A USB subscription lasts until it is removed
+or the fixture restarts, so start with `unsubscribeAll()`:
+
+```js
+import { Subjects, eventSubject } from '@enody/enody';
+
+await runtime.unsubscribeAll();
+await runtime.subscribe(Subjects.fixtureState);
+runtime.onEvent((message) => console.log(eventSubject(message.event), message.event));
 ```
 
 ### Manage stored appearance presets
@@ -117,8 +167,10 @@ const networks = await host.wifiScan();
 await host.wifiJoin('Studio WiFi', 'network-password');
 ```
 
-Pass an empty password for open networks. Lower-level `networkScan()` and
-`networkJoin()` helpers are also exported for non-WiFi network variants.
+Pass an empty password for open networks. The lower-level
+`networkScan(networkInterface, filters)` and
+`networkJoin(networkInterface, network, credentials)` take the
+`NetworkInterface` to use, and `networkInterfaces()` lists the ones a host has.
 
 ### Enable SDK diagnostics
 
@@ -130,7 +182,8 @@ const environment = new UsbEnvironment({ logger: console });
 ```
 
 Command timeouts reject with `code: 'ENODY_COMMAND_TIMEOUT'`, and device errors
-include `deviceError` and `command` fields for application-level handling.
+include `deviceError` (`{ type, name }`, with `ErrorType` naming the types) and
+`command` fields for application-level handling.
 
 ### Work offline with bundled sample data
 
@@ -216,8 +269,9 @@ UsbEnvironment -> Runtime -> Host -> Fixture -> Source -> Emitter
 Key exports:
 
 - `UsbEnvironment`, `Runtime`, `Host`, `Fixture`, `Source`, `Emitter`
-- `Configuration`, `Flux`, `Version`
-- `Network`, `NetworkCredentials`, `WifiAuth`, `WifiNetwork`
+- `Configuration`, `Flux`, `Transition`, `Version`, `FIRMWARE_VERSION_MIN`, `OutdatedError`
+- `Network`, `NetworkCredentials`, `NetworkInterface`, `WifiAuth`, `WifiNetwork`
+- `Subjects`, `eventSubject`, `subjectMatches`
 - `describeCommand`, `ErrorType`, `errorTypeName`
 - `CONFIGURATION_PRESETS_KEY`
 - `sampleFixture`, `sampleSource`, `sampleEmitter`
