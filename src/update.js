@@ -17,7 +17,7 @@
  */
 
 import { Runtime, UsbEnvironment } from './device.js';
-import { Version } from './message.js';
+import { FIRMWARE_VERSION_MIN, Version } from './message.js';
 import {
   DEFAULT_FLASH_SIZE,
   DEFAULT_FLASH_BAUDRATE,
@@ -31,7 +31,6 @@ export const DEFAULT_FIRMWARE_API_URL = 'https://api.enody.lighting';
 const UPDATE_VERIFY_TIMEOUT = 30000;
 const UPDATE_VERIFY_DELAY = 3000;
 const VERSION_PART = /^\+?[0-9]+$/;
-const FIRMWARE_VERSION_MIN = new Version(0, 3, 0);
 
 function parseFirmwareVersion(text) {
   const parts = String(text).split('.');
