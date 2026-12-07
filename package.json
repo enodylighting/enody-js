@@ -1,6 +1,6 @@
 {
   "name": "@enody/enody",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "description": "JavaScript SDK for Enody spectrally tunable lighting devices and EP01 firmware updates.",
   "type": "module",
   "main": "./src/node/index.js",
