@@ -22,6 +22,7 @@ import {
   Source,
   SpectralData,
   Subjects,
+  Transition,
   UpdateTarget,
   Version,
   WifiAuth,
@@ -467,6 +468,45 @@ function spectralMeasurementsFromJson(spectralDataJson) {
     wrongAnswer = error;
   }
   assert(/Unexpected response/.test(wrongAnswer?.message), 'Runtime.subscribe refuses an answer to another command');
+}
+
+// --- Fixture transitions wait for their end ---
+{
+  const fixtureId = uuidV4();
+  let transitionOptions = null;
+  const target = { configuration: Configuration.blackbody(2700), flux: Flux.relative(0.5) };
+  const fixture = new Fixture({
+    info: { identifier: fixtureId },
+    transport: {
+      async sendCommand(commandBytes, resource, context, options) {
+        if (startsWith(commandBytes, [4, 4])) {
+          transitionOptions = options;
+          return response(['fixture', 'transitionEnd'], { transition: {}, state: target }, fixtureId);
+        }
+        if (startsWith(commandBytes, [4, 3])) {
+          return response(['fixture', 'state'], { state: target }, uuidV4());
+        }
+        throw new Error(`Unexpected command ${Array.from(commandBytes).join(',')}`);
+      },
+    },
+  });
+
+  const ended = await fixture.transition(Transition.linear(target, 1500));
+  assert(ended === target, 'Fixture.transition returns the state it ended in');
+  assert(transitionOptions.timeoutMs === 3500, 'Fixture.transition waits its duration and two seconds');
+  assert(
+    transitionOptions.responsePredicate(response(['fixture', 'transitionEnd']))
+      && !transitionOptions.responsePredicate(response(['fixture', 'transitionStart'])),
+    'Fixture.transition waits past TransitionStart for TransitionEnd',
+  );
+
+  let wrongResource = null;
+  try {
+    await fixture.state();
+  } catch (error) {
+    wrongResource = error;
+  }
+  assert(/another resource/.test(wrongResource?.message), 'Fixture.state refuses an answer from another resource');
 }
 
 // --- Emitters read flux range from info and spectral data in batches ---

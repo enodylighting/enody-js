@@ -30,6 +30,7 @@ import { getDefaultSerialProvider } from './serial-provider-registry.js';
 const SPECTRAL_BATCH_SIZE = 32;
 const NETWORK_COMMAND_TIMEOUT_MS = 10000;
 const TOKEN_GENERATE_TIMEOUT_MS = 30000;
+const TRANSITION_END_TIMEOUT_MS = 2000;
 export const CONFIGURATION_PRESETS_KEY = 'dev.enody.configuration-presets';
 
 function defaultLogListener(logEvent) {
@@ -130,6 +131,12 @@ function expectEvent(message, ...types) {
     }
   }
   return event;
+}
+
+function expectResource(message, resource) {
+  if (!message.resource || uuidToString(message.resource) !== uuidToString(resource)) {
+    throw new Error('Unexpected response: from another resource');
+  }
 }
 
 async function askHostInfo(transport) {
@@ -589,6 +596,22 @@ async function showDisplay(resource, level, command) {
   return { configuration, flux };
 }
 
+async function readState(resource, level, command) {
+  const message = await resource.transport.sendCommand(command, resource._resourceIdentifier);
+  expectResource(message, resource._resourceIdentifier);
+  return expectEvent(message, level, 'state').state;
+}
+
+async function runTransition(resource, level, command, transition, options) {
+  const message = await resource.transport.sendCommand(command, resource._resourceIdentifier, null, {
+    timeoutMs: transition.method.durationMs + TRANSITION_END_TIMEOUT_MS,
+    responsePredicate: (response) => response.event?.event?.type === 'transitionEnd',
+    onIntermediateResponse: options.onIntermediateResponse,
+  });
+  expectResource(message, resource._resourceIdentifier);
+  return expectEvent(message, level, 'transitionEnd').state;
+}
+
 export class Fixture {
   static fromJson(jsonData) {
     const sources = jsonData.sources.map((source) => Source.fromJson(source));
@@ -661,6 +684,22 @@ export class Fixture {
       return unreachableResource('display');
     }
     return showDisplay(this, 'fixture', Commands.fixtureDisplay(config, normalizeFlux(flux)));
+  }
+
+  /** The fixture's current target state, `{ configuration, flux }`. */
+  async state() {
+    if (!this.transport || !this._resourceIdentifier) {
+      return unreachableResource('state');
+    }
+    return readState(this, 'fixture', Commands.fixtureState());
+  }
+
+  /** Run a transition (`Transition.linear`) and wait for its end; returns the state it ended in. */
+  async transition(transition, options = {}) {
+    if (!this.transport || !this._resourceIdentifier) {
+      return unreachableResource('transition');
+    }
+    return runTransition(this, 'fixture', Commands.fixtureTransition(transition), transition, options);
   }
 
   async setCCT(kelvin, brightness = 1.0) {
@@ -767,6 +806,21 @@ export class Source {
     return showDisplay(this, 'source', Commands.sourceDisplay(config, normalizeFlux(flux)));
   }
 
+  /** The source's current target state, `{ configuration, flux }`. */
+  async state() {
+    if (!this.transport || !this._resourceIdentifier) {
+      return unreachableResource('state');
+    }
+    return readState(this, 'source', Commands.sourceState());
+  }
+
+  /** Run a transition (`Transition.linear`) and wait for its end; returns the state it ended in. */
+  async transition(transition, options = {}) {
+    if (!this.transport || !this._resourceIdentifier) {
+      return unreachableResource('transition');
+    }
+    return runTransition(this, 'source', Commands.sourceTransition(transition), transition, options);
+  }
 }
 
 export class Emitter {
@@ -816,6 +870,16 @@ export class Emitter {
       this._resourceIdentifier,
     );
     return expectEvent(message, 'emitter', 'fluxSet').flux.value;
+  }
+
+  /** The emitter's current target state, `{ flux }` as a ratio from 0 to 1. */
+  async state() {
+    if (!this.transport || !this._resourceIdentifier) {
+      return unreachableResource('state');
+    }
+    const message = await this.transport.sendCommand(Commands.emitterState(), this._resourceIdentifier);
+    expectResource(message, this._resourceIdentifier);
+    return expectEvent(message, 'emitter', 'state').state;
   }
 
   /** The emitter's spectral data metadata, `{ identifier, domain: { start, end }, sampleCount }`. */
