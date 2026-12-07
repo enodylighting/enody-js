@@ -405,6 +405,34 @@ function spectralMeasurementsFromJson(spectralDataJson) {
   assert(new Transport(adapter).getPid() === 0x1001, 'esptool-js sees a USB Serial/JTAG port on Node');
 }
 
+// --- esptool-js lets go of a Node port's reader before it closes the port ---
+{
+  const adapter = new NodeSerialPortAdapter({ path: '/dev/cu.test' });
+  let pendingAtClose = null;
+  adapter._closed = false;
+  adapter._port = {
+    close(callback) {
+      pendingAtClose = adapter._pendingReads.length;
+      adapter._closed = true;
+      adapter.cancelReads();
+      callback(null);
+    },
+  };
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+  const transport = new Transport(adapter);
+  transport.readLoop();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await transport.disconnect();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  process.off('unhandledRejection', onUnhandled);
+  assert(
+    pendingAtClose === 0 && unhandled.length === 0,
+    `esptool-js cancels its read before closing a Node port (${pendingAtClose} pending, ${unhandled.length} unhandled)`,
+  );
+}
+
 // --- Node adapter walks esptool's USB-JTAG reset as WebSerial does ---
 {
   const lines = [];

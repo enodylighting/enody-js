@@ -53,7 +53,11 @@ class NodeSerialReader {
     this.adapter.cancelReads();
   }
 
-  releaseLock() {}
+  releaseLock() {
+    if (this.adapter._reader === this) {
+      this.adapter._reader = null;
+    }
+  }
 }
 
 class NodeSerialWriter {
@@ -77,6 +81,7 @@ export class NodeSerialPortAdapter {
     this.path = info.path;
     this._port = null;
     this._lines = LINES_AT_OPEN;
+    this._reader = null;
     this._readQueue = [];
     this._pendingReads = [];
     this._closed = true;
@@ -85,7 +90,11 @@ export class NodeSerialPortAdapter {
 
   get readable() {
     return {
-      getReader: () => new NodeSerialReader(this),
+      locked: this._reader !== null,
+      getReader: () => {
+        this._reader = new NodeSerialReader(this);
+        return this._reader;
+      },
     };
   }
 
@@ -159,6 +168,7 @@ export class NodeSerialPortAdapter {
 
     this._port = port;
     this._lines = LINES_AT_OPEN;
+    this._reader = null;
   }
 
   async close() {
