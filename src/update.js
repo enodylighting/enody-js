@@ -1,13 +1,18 @@
 /**
  * Firmware update helpers for EP01 devices.
  *
+ * For a host, `UpdateTarget` reads the versions `api.enody.lighting` offers
+ * its identifier, writes a version's `recover` install through the chip's ROM
+ * bootloader, and waits for the host to come back running that version. Every
+ * region is downloaded and checked against the offer before anything is
+ * written.
+ *
  * The browser SDK cannot enumerate USB serial numbers the way the native
- * SDKs do, so `macAddress()` returns `null`. Everything else is aligned with
- * the native flow: discover a target, inspect available versions, then flash.
+ * SDKs do, so `macAddress()` returns `null`.
  */
 
 import { Runtime, UsbEnvironment } from './device.js';
-import { Version, compareVersions } from './message.js';
+import { Version } from './message.js';
 import {
   DEFAULT_FLASH_SIZE,
   DEFAULT_FLASH_BAUDRATE,
@@ -17,23 +22,120 @@ import {
   isSerialDisconnectError,
 } from './esp-flasher.js';
 
-export const DEFAULT_FIRMWARE_BASE_URL = 'https://firmware.enody.lighting';
+export const DEFAULT_FIRMWARE_API_URL = 'https://api.enody.lighting';
 const UPDATE_VERIFY_TIMEOUT = 30000;
 const UPDATE_VERIFY_DELAY = 3000;
+const VERSION_PART = /^\+?[0-9]+$/;
 
-function joinUrl(baseUrl, ...parts) {
-  const trimmed = String(baseUrl).replace(/\/+$/, '');
-  return `${trimmed}/${parts.map((part) => String(part).replace(/^\/+|\/+$/g, '')).join('/')}`;
+function parseFirmwareVersion(text) {
+  const parts = String(text).split('.');
+  if (parts.length !== 3 || !parts.every((part) => VERSION_PART.test(part))) {
+    return null;
+  }
+
+  const [major, minor, patch] = parts.map(Number);
+  if (major > 0xff || minor > 0xff || patch > 0xffff) {
+    return null;
+  }
+  return new Version(major, minor, patch);
 }
 
-function sortVersionStrings(versions) {
-  return [...versions].sort((left, right) => {
-    try {
-      return compareVersions(right, left);
-    } catch (error) {
-      return String(right).localeCompare(String(left));
+function runningVersion(version) {
+  if (version instanceof Version) {
+    return version;
+  }
+  return parseFirmwareVersion(version ?? '') ?? new Version();
+}
+
+function offeredVersion(entry) {
+  const version = parseFirmwareVersion(entry.version);
+  if (!version) {
+    throw new Error(`Version ${entry.version} is not major.minor.patch`);
+  }
+  return version;
+}
+
+function newestFirst(versions) {
+  return versions
+    .map((entry) => ({ entry, version: parseFirmwareVersion(entry.version) }))
+    .filter(({ version }) => version !== null)
+    .sort((left, right) => right.version.compare(left.version));
+}
+
+function isObject(value) {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isU32(value) {
+  return Number.isInteger(value) && value >= 0 && value <= 0xffffffff;
+}
+
+function readRegion(region) {
+  if (!isObject(region)) {
+    return null;
+  }
+
+  const { name, offset, length, sha256, href } = region;
+  if (typeof name !== 'string' || !isU32(offset) || !isU32(length)
+    || typeof sha256 !== 'string' || typeof href !== 'string') {
+    return null;
+  }
+  return { name, offset, length, sha256, href };
+}
+
+/**
+ * The versions of a `GET /hosts/{host}/firmware` answer, each with the regions
+ * of its first `recover` install or null, or null when the answer is not an
+ * offer. Members the contract does not name and installs whose method is not
+ * `recover` are skipped, as the contract asks of clients.
+ */
+function readOffer(document) {
+  if (!isObject(document) || !Array.isArray(document.versions)) {
+    return null;
+  }
+
+  const versions = [];
+  for (const entry of document.versions) {
+    if (!isObject(entry) || typeof entry.version !== 'string' || !Array.isArray(entry.installs)) {
+      return null;
     }
-  });
+
+    let regions = null;
+    for (const install of entry.installs) {
+      if (!isObject(install) || typeof install.method !== 'string') {
+        return null;
+      }
+      if (install.method !== 'recover') {
+        continue;
+      }
+      if (!Array.isArray(install.regions)) {
+        return null;
+      }
+
+      const read = install.regions.map(readRegion);
+      if (read.includes(null)) {
+        return null;
+      }
+      regions ??= read;
+    }
+    versions.push({ version: entry.version, regions });
+  }
+  return versions;
+}
+
+function recoverRegions(entry) {
+  if (!entry.regions) {
+    throw new Error(`${entry.version} has no recover install.`);
+  }
+  return entry.regions;
+}
+
+function resolveHref(href, apiUrl) {
+  try {
+    return new URL(href, new URL(apiUrl, globalThis.location?.href)).href;
+  } catch (error) {
+    throw new Error(`Failed to resolve ${href}`);
+  }
 }
 
 function abortError(signal) {
@@ -220,57 +322,17 @@ async function sha256Hex(data) {
     .join('');
 }
 
-async function downloadPayload(hostId, payload, baseUrl, fetchImpl, onLog = null, signal = null) {
-  throwIfAborted(signal);
-  onLog?.(`Downloading ${payload.data} (${payload.length} bytes)...`);
-  const response = await fetchImpl(joinUrl(baseUrl, hostId, payload.data), signal ? { signal } : undefined);
-  throwIfAborted(signal);
-  if (!response.ok) {
-    throw new Error(`Failed to download payload ${payload.data}`);
-  }
-
-  const data = new Uint8Array(await response.arrayBuffer());
-  throwIfAborted(signal);
-  if (typeof payload.length === 'number' && data.length !== payload.length) {
+async function checkRegion(region, data) {
+  if (data.length !== region.length) {
     throw new Error(
-      `Payload ${payload.data} size mismatch: expected ${payload.length} bytes, got ${data.length}`,
+      `Region ${region.name} size mismatch: expected ${region.length} bytes, got ${data.length}`,
     );
   }
 
-  if (payload.sha256) {
-    const digest = await sha256Hex(data);
-    if (digest !== payload.sha256) {
-      throw new Error(`Payload ${payload.data} failed SHA-256 verification`);
-    }
-    onLog?.(`Verified ${payload.data}`);
+  const hash = await sha256Hex(data);
+  if (hash !== region.sha256) {
+    throw new Error(`Region ${region.name} SHA-256 mismatch: expected ${region.sha256}, got ${hash}`);
   }
-
-  return data;
-}
-
-function assertManifestPayload(payload, version, index) {
-  if (!payload || typeof payload !== 'object') {
-    throw new Error(`Firmware version ${version} payload ${index + 1} is invalid`);
-  }
-
-  if (!Number.isInteger(payload.offset) || payload.offset < 0) {
-    throw new Error(`Firmware version ${version} payload ${index + 1} is missing a valid flash offset`);
-  }
-
-  if (typeof payload.data !== 'string' || payload.data.length === 0) {
-    throw new Error(`Firmware version ${version} payload ${index + 1} is missing a data path`);
-  }
-
-  return payload;
-}
-
-function manifestPayloads(entry) {
-  const payloads = entry?.payload;
-  if (!Array.isArray(payloads) || payloads.length === 0) {
-    throw new Error(`Firmware version ${entry?.version ?? '(unknown)'} has no payload components`);
-  }
-
-  return payloads.map((payload, index) => assertManifestPayload(payload, entry.version, index));
 }
 
 function toUint8Array(image) {
@@ -315,8 +377,8 @@ export class UpdateTarget {
       runtime,
       host,
       port: runtime.transport.port,
-      baseUrl: options.baseUrl ?? DEFAULT_FIRMWARE_BASE_URL,
-      fetchImpl: options.fetch ?? fetch.bind(globalThis),
+      apiUrl: options.apiUrl,
+      fetchImpl: options.fetch,
       filters: runtime.transport.filters,
       path: runtime.transport.port?.path,
       serial: runtime.transport.serial,
@@ -338,8 +400,8 @@ export class UpdateTarget {
     const environment = new UsbEnvironment(options);
     return new UpdateTarget({
       port,
-      baseUrl: options.baseUrl ?? DEFAULT_FIRMWARE_BASE_URL,
-      fetchImpl: options.fetch ?? fetch.bind(globalThis),
+      apiUrl: options.apiUrl,
+      fetchImpl: options.fetch,
       filters: environment.options.filters,
       path: options.path ?? port?.path,
       serial: environment.serial,
@@ -356,7 +418,7 @@ export class UpdateTarget {
     this.hostIdentifier = options.hostIdentifier ?? null;
     this.hostVersion = options.hostVersion ?? null;
     this.port = options.port ?? null;
-    this.baseUrl = options.baseUrl ?? DEFAULT_FIRMWARE_BASE_URL;
+    this.apiUrl = options.apiUrl ?? DEFAULT_FIRMWARE_API_URL;
     this.fetchImpl = options.fetchImpl ?? fetch.bind(globalThis);
     this.filters = options.filters ?? [];
     this.path = options.path ?? this.port?.path ?? null;
@@ -364,7 +426,7 @@ export class UpdateTarget {
     this.flasherFactory = options.flasherFactory
       ?? ((port, flasherOptions) => new ESPFlasher(port, flasherOptions));
     this.runtimeFactory = options.runtimeFactory ?? ((port) => Runtime.connect(port));
-    this._manifest = null;
+    this._offer = null;
   }
 
   identifier() {
@@ -379,74 +441,74 @@ export class UpdateTarget {
     return null;
   }
 
+  /** The versions `api.enody.lighting` offers this host, as `{ version, regions }`, in the offer's order. */
   async firmwareVersions() {
-    if (this._manifest) {
-      return this._manifest;
+    if (this._offer) {
+      return this._offer;
     }
 
     if (!this.identifier()) {
-      throw new Error('No host identifier is available for firmware manifest lookup');
+      throw new Error('No host identifier is available for firmware lookup');
     }
 
-    const response = await this.fetchImpl(joinUrl(this.baseUrl, this.identifier(), 'firmware.json'));
-    if (!response.ok) {
-      throw new Error(`Failed to fetch firmware manifest for ${this.identifier()}`);
+    const path = `/hosts/${this.identifier()}/firmware`;
+    const response = await this._get(path, 'application/json');
+    const versions = readOffer(await response.json().catch(() => null));
+    if (!versions) {
+      throw new Error(`Failed to read the firmware offered at ${path}`);
     }
 
-    const manifest = await response.json();
-    manifest.sort((left, right) => {
-      try {
-        return compareVersions(right.version, left.version);
-      } catch (error) {
-        return String(right.version).localeCompare(String(left.version));
-      }
-    });
-    this._manifest = manifest;
-    return manifest;
+    this._offer = versions;
+    return versions;
   }
 
+  /** The offered versions a host can report, newest first. */
   async availableFirmware() {
-    return sortVersionStrings((await this.firmwareVersions()).map((entry) => entry.version));
+    return newestFirst(await this.firmwareVersions()).map(({ entry }) => entry.version);
   }
 
   async updateAvailable() {
-    const current = this.version();
-    const versions = await this.availableFirmware();
-    if (!current) {
-      return versions.length > 0;
-    }
-    return versions.some((version) => compareVersions(version, current) > 0);
+    const current = runningVersion(this.version());
+    return newestFirst(await this.firmwareVersions())
+      .some(({ version }) => version.compare(current) > 0);
   }
 
-  async downloadFirmwarePayloads(version, options = {}) {
-    throwIfAborted(options.signal);
-    const selected = (await this.firmwareVersions()).find((entry) => entry.version === version);
-    if (!selected) {
-      throw new Error(`Version ${version} not found`);
-    }
-
-    const payloads = [];
-    for (const payload of manifestPayloads(selected)) {
-      payloads.push({
-        address: payload.offset,
-        data: await downloadPayload(
-          this.identifier(),
-          payload,
-          this.baseUrl,
-          this.fetchImpl,
-          options.onLog,
-          options.signal,
-        ),
+  async _get(href, accept, signal = null) {
+    const url = resolveHref(href, this.apiUrl);
+    let response;
+    try {
+      response = await this.fetchImpl(url, {
+        headers: { Accept: accept },
+        ...(signal ? { signal } : {}),
       });
-      throwIfAborted(options.signal);
+    } catch (error) {
+      throwIfAborted(signal);
+      throw new Error(`Failed to fetch ${url}`);
     }
 
-    return payloads;
+    if (response.status !== 200) {
+      throw new Error(`Failed to fetch ${url}: ${response.status}`);
+    }
+    return response;
+  }
+
+  async _downloadRegion(region, signal = null) {
+    const response = await this._get(region.href, 'application/octet-stream', signal);
+    let data;
+    try {
+      data = new Uint8Array(await response.arrayBuffer());
+    } catch (error) {
+      throwIfAborted(signal);
+      throw new Error(`Failed to download ${region.name}`);
+    }
+
+    await checkRegion(region, data);
+    return data;
   }
 
   async flashFirmwareImage(image, options = {}) {
     if (!Number.isInteger(options.offset) || options.offset < 0) {
-      throw new Error('flashFirmwareImage requires options.offset; manifest updates should use updateDevice()');
+      throw new Error('flashFirmwareImage requires options.offset; offered firmware is written by updateDevice()');
     }
 
     const payload = {
@@ -832,6 +894,11 @@ export class UpdateTarget {
     }
   }
 
+  /**
+   * Downloads the offered `version`'s `recover` install, checks every region
+   * against the offer, writes it, and waits for the host to come back running
+   * it.
+   */
   async updateDevice(version, options = {}) {
     throwIfAborted(options.signal);
 
@@ -841,18 +908,31 @@ export class UpdateTarget {
       hostIdentifier: this.identifier(),
       port: summarizePort(this.port),
     });
-    const payloads = await this.downloadFirmwarePayloads(version, options);
+    const selected = (await this.firmwareVersions()).find((entry) => entry.version === version);
+    if (!selected) {
+      throw new Error(`Version ${version} not found`);
+    }
+    const release = offeredVersion(selected);
+    const regions = recoverRegions(selected);
+
+    options.onLog?.(`Downloading firmware version ${release}...`);
+    const payloads = [];
+    for (const region of regions) {
+      options.onLog?.(`  Downloading ${region.name} (${region.length} bytes at offset 0x${region.offset.toString(16)})...`);
+      payloads.push({ address: region.offset, data: await this._downloadRegion(region, options.signal) });
+    }
     throwIfAborted(options.signal);
     diagnosticLog(options.onLog, 'update-device:payloads-downloaded', {
       version,
       payloads: summarizePayloads(payloads),
     });
-    options.onLog?.(`Flashing ${payloads.length} payload(s) of ${version}...`);
+
+    options.onLog?.(`Flashing ${payloads.length} payload(s) of ${release}...`);
     await this.flashPayloads(payloads, options);
     throwIfAborted(options.signal);
-    options.onLog?.(`Flash complete. Verifying ${version}...`);
+    options.onLog?.(`Flash complete. Verifying ${release}...`);
     await this.verifyUpdatedHost({
-      expectedVersion: version,
+      expectedVersion: release,
       timeoutMs: options.timeoutMs,
       intervalMs: options.intervalMs,
       onLog: options.onLog,

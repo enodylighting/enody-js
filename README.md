@@ -189,11 +189,11 @@ await target.updateDevice(versions[0], {
 });
 ```
 
-By default the updater fetches manifests from `https://firmware.enody.lighting`. In local development you can point it at a proxy:
+The updater reads the versions `https://api.enody.lighting` offers each host and writes a version's `recover` install through the ROM bootloader. It downloads every region and checks its length and SHA-256 against the offer before it writes anything, then waits for the host to come back running that version. To use a stand-in for the API, such as a local proxy:
 
 ```js
 const [target] = await UpdateTarget.discover({
-  baseUrl: '/firmware',
+  apiUrl: 'http://localhost:8080',
 });
 ```
 

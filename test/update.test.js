@@ -1,5 +1,6 @@
+import { createHash } from 'node:crypto';
 import { Version } from '../src/message.js';
-import { UpdateTarget } from '../src/update.js';
+import { DEFAULT_FIRMWARE_API_URL, UpdateTarget } from '../src/update.js';
 
 let passed = 0;
 let failed = 0;
@@ -130,6 +131,298 @@ function verifyOnce(target, expectedVersion, logs = []) {
     (error) => error.message === 'Timed out waiting for update verification.',
     'Verify times out when the host never answers',
   );
+}
+
+const API = 'http://stand-in.test';
+const OFFER_PATH = `/hosts/${HOST}/firmware`;
+const text = (value) => new TextEncoder().encode(value);
+const sha256 = (value) => createHash('sha256').update(text(value)).digest('hex');
+
+// An offer as the API writes one, with members and a method this client does
+// not know, and the bytes served for its regions: 0.3.0's app is not the one
+// the offer names.
+function standInOffer() {
+  return {
+    versions: [
+      {
+        version: '0.3.1',
+        secure_version: 0,
+        href: `${OFFER_PATH}/0.3.1`,
+        installs: [
+          { method: 'update', slots: [{ offset: 3276800, length: 4 }] },
+          {
+            method: 'recover',
+            regions: [
+              { name: 'bootloader', offset: 0, length: 4, sha256: sha256('boot'), href: `${OFFER_PATH}/0.3.1/regions/0x0`, treatment: 'signed' },
+              { name: 'app', offset: 0x20000, length: 4, sha256: sha256('app!'), href: `${OFFER_PATH}/0.3.1/regions/0x20000` },
+            ],
+          },
+        ],
+      },
+      {
+        version: '0.3.0',
+        secure_version: 0,
+        href: `${OFFER_PATH}/0.3.0`,
+        installs: [
+          {
+            method: 'recover',
+            regions: [
+              { name: 'app', offset: 0x20000, length: 4, sha256: sha256('app!'), href: `${OFFER_PATH}/0.3.0/regions/0x20000` },
+            ],
+          },
+        ],
+      },
+    ],
+    links: { host: `/hosts/${HOST}` },
+  };
+}
+
+function standInRegions() {
+  return {
+    [`${OFFER_PATH}/0.3.1/regions/0x0`]: 'boot',
+    [`${OFFER_PATH}/0.3.1/regions/0x20000`]: 'app!',
+    [`${OFFER_PATH}/0.3.0/regions/0x20000`]: 'app?',
+  };
+}
+
+// Answers a GET of each path in `routes` with its body, and of any other with
+// 404, as `base` would, and records every request.
+function standIn(routes, base = API) {
+  const requests = [];
+  const fetchImpl = async (url, init = {}) => {
+    requests.push({ url, accept: init.headers?.Accept ?? null });
+    const path = url.startsWith(base) ? url.slice(base.length) : null;
+    const body = path === null ? undefined : routes[path];
+    if (body === undefined) {
+      return new Response('{"type":"https://api.enody.lighting/problems/not-found","title":"Not found","status":404}', { status: 404 });
+    }
+    if (body instanceof Response) {
+      return body;
+    }
+    return new Response(typeof body === 'string' ? body : JSON.stringify(body), { status: 200 });
+  };
+  return { fetchImpl, requests, paths: () => requests.map(({ url }) => url.slice(base.length)) };
+}
+
+class RecordingFlasher {
+  constructor(sessions) {
+    this.calls = [];
+    sessions.push(this);
+  }
+
+  async connect() {
+    this.calls.push('connect');
+  }
+
+  async flash(payloads, onProgress) {
+    this.calls.push(['flash', payloads.map(({ address, data }) => [address, new TextDecoder().decode(data)])]);
+    payloads.forEach(({ data }, index) => onProgress?.(index, data.length, data.length));
+  }
+
+  async reboot() {
+    this.calls.push('reboot');
+  }
+
+  async disconnect() {
+    this.calls.push('disconnect');
+  }
+}
+
+// A host on `current` behind a stand-in API, whose port comes back running the
+// last version written.
+function updateTarget(current, routes, options = {}) {
+  const port = fakePort();
+  const api = standIn(routes);
+  const sessions = [];
+  const written = [];
+  const target = new UpdateTarget({
+    port,
+    serial: fakeSerial(port),
+    hostIdentifier: HOST,
+    hostVersion: current,
+    apiUrl: API,
+    fetchImpl: api.fetchImpl,
+    flasherFactory: () => new RecordingFlasher(sessions),
+    runtimeFactory: async () => fakeRuntime(async () => fakeHost(written.at(-1) ?? current)),
+    ...options,
+  });
+  const update = (version, logs = [], progress = []) => target.updateDevice(version, {
+    refreshIntervalMs: 0,
+    intervalMs: 0,
+    onLog: (line) => {
+      logs.push(line);
+      const flashing = /^Flashing \d+ payload\(s\) of (.+)\.\.\.$/.exec(line);
+      if (flashing) {
+        written.push(flashing[1]);
+      }
+    },
+    onProgress: (...event) => progress.push(event),
+  });
+  return { target, api, sessions, update };
+}
+
+function flashed(sessions) {
+  return sessions.flatMap((session) => session.calls.filter((call) => call[0] === 'flash').map((call) => call[1]));
+}
+
+// --- An offer is read as the contract says ---
+{
+  const { target, api } = updateTarget('0.2.3', { [OFFER_PATH]: standInOffer() });
+  const versions = await target.firmwareVersions();
+
+  assert(versions.map(({ version }) => version).join(',') === '0.3.1,0.3.0', 'The offer lists its versions in its own order');
+  assert(versions[0].regions.map(({ offset }) => offset).join(',') === '0,131072', 'A version keeps its recover regions in the listed order');
+  assert(versions[1].regions.map(({ offset }) => offset).join(',') === '131072', 'Each version has its own regions');
+  assert(Object.keys(versions[0].regions[0]).join(',') === 'name,offset,length,sha256,href', 'A region keeps only the members the contract names');
+  assert(api.requests.length === 1 && api.requests[0].url === `${API}${OFFER_PATH}`, 'The offer is fetched from /hosts/{host}/firmware');
+  assert(api.requests[0].accept === 'application/json', 'The offer is fetched with Accept: application/json');
+
+  await target.availableFirmware();
+  assert(api.requests.length === 1, 'One target reads the offer once');
+}
+
+// --- An install downloads only as offered, and writes only what it checked ---
+{
+  const routes = { [OFFER_PATH]: standInOffer(), ...standInRegions() };
+  const logs = [];
+  const progress = [];
+  const { api, sessions, update } = updateTarget('0.3.0', routes);
+  await update('0.3.1', logs, progress);
+
+  assert(
+    JSON.stringify(flashed(sessions)) === JSON.stringify([[[0, 'boot'], [0x20000, 'app!']]]),
+    'The recover regions are written at their offsets, in the listed order, in one session',
+  );
+  assert(sessions[0].calls.join(' ').startsWith('connect flash'), 'The write goes through the ROM bootloader session');
+  assert(
+    api.paths().join(' ') === [OFFER_PATH, `${OFFER_PATH}/0.3.1/regions/0x0`, `${OFFER_PATH}/0.3.1/regions/0x20000`].join(' '),
+    'Only the offer and the hrefs it gives are fetched',
+  );
+  assert(api.requests.slice(1).every(({ accept }) => accept === 'application/octet-stream'), 'Regions are fetched as application/octet-stream');
+  for (const line of [
+    'Downloading firmware version 0.3.1...',
+    '  Downloading bootloader (4 bytes at offset 0x0)...',
+    '  Downloading app (4 bytes at offset 0x20000)...',
+    'Flashing 2 payload(s) of 0.3.1...',
+    'Flash complete. Verifying 0.3.1...',
+    `Verified hostInfo for ${HOST} (version 0.3.1).`,
+  ]) {
+    assert(logs.includes(line), `The update says "${line.trim()}"`);
+  }
+  assert(JSON.stringify(progress) === '[[0,4,4],[1,4,4]]', 'Progress counts the regions written');
+}
+
+// --- A region that is not the bytes the offer names is never written ---
+{
+  const routes = { [OFFER_PATH]: standInOffer(), ...standInRegions() };
+  const changed = updateTarget('0.2.3', routes);
+  await assertRejects(
+    changed.update('0.3.0'),
+    (error) => error.message === `Region app SHA-256 mismatch: expected ${sha256('app!')}, got ${sha256('app?')}`,
+    'A region whose SHA-256 differs from the offer is refused',
+  );
+  assert(changed.sessions.length === 0, 'Nothing is written when a region fails its check');
+
+  const short = updateTarget('0.2.3', { ...routes, [`${OFFER_PATH}/0.3.1/regions/0x20000`]: 'app' });
+  await assertRejects(
+    short.update('0.3.1'),
+    (error) => error.message === 'Region app size mismatch: expected 4 bytes, got 3',
+    'A region whose length differs from the offer is refused',
+  );
+  assert(short.sessions.length === 0, 'Nothing is written when a later region fails its check');
+}
+
+// --- The gate entry of a Space manifest is never installable ---
+{
+  // The first entry of a gated Space manifest, as older clients read it.
+  const gatedManifest = [
+    {
+      version: '0.3.0',
+      payload: [{
+        offset: 0,
+        length: 0,
+        sha256: '0'.repeat(64),
+        data: '\n\n====\nSTOP: firmware 0.3.0 and later need a newer enody CLI.\n====\nNothing was written to the lamp',
+      }],
+    },
+    { version: '0.2.3', payload: [{ data: 'firmware-0.2.3.bin', length: 4, offset: 0x20000, sha256: sha256('app!') }] },
+  ];
+
+  const space = updateTarget('0.2.3', { [OFFER_PATH]: gatedManifest });
+  await assertRejects(
+    space.update('0.3.0'),
+    (error) => error.message === `Failed to read the firmware offered at ${OFFER_PATH}`,
+    'A Space manifest is not read as an offer',
+  );
+  assert(space.sessions.length === 0, 'Nothing is written from a Space manifest');
+
+  const gateShaped = updateTarget('0.2.3', { [OFFER_PATH]: { versions: gatedManifest } });
+  await assertRejects(
+    gateShaped.target.firmwareVersions(),
+    (error) => error.message === `Failed to read the firmware offered at ${OFFER_PATH}`,
+    'A gate entry inside an offer makes the offer unreadable',
+  );
+
+  const port = fakePort();
+  const api = standIn({ [OFFER_PATH]: standInOffer() }, DEFAULT_FIRMWARE_API_URL);
+  const target = new UpdateTarget({ port, hostIdentifier: HOST, hostVersion: '0.2.3', fetchImpl: api.fetchImpl });
+  await target.availableFirmware();
+  assert(DEFAULT_FIRMWARE_API_URL === 'https://api.enody.lighting', 'Firmware comes from api.enody.lighting by default');
+  assert(api.requests.every(({ url }) => url.startsWith('https://api.enody.lighting/')), 'The default target never asks the Space manifests');
+}
+
+// --- Refusals leave the host as it is ---
+{
+  const offer = standInOffer();
+  const cases = [
+    ['an unknown host', {}, '0.3.1', `Failed to fetch ${API}${OFFER_PATH}: 404`],
+    ['a rate limit', { [OFFER_PATH]: new Response('', { status: 429, headers: { 'Retry-After': '60' } }) }, '0.3.1', `Failed to fetch ${API}${OFFER_PATH}: 429`],
+    ['an origin that could not answer', { [OFFER_PATH]: new Response('', { status: 503, headers: { 'Retry-After': '5' } }) }, '0.3.1', `Failed to fetch ${API}${OFFER_PATH}: 503`],
+    ['an answer that is not JSON', { [OFFER_PATH]: '<html>' }, '0.3.1', `Failed to read the firmware offered at ${OFFER_PATH}`],
+    ['an empty offer', { [OFFER_PATH]: { versions: [] } }, '0.3.1', 'Version 0.3.1 not found'],
+    ['a version not offered', { [OFFER_PATH]: offer }, '0.3.2', 'Version 0.3.2 not found'],
+    ['a version that is not major.minor.patch', { [OFFER_PATH]: { versions: [{ version: 'latest', installs: [] }] } }, 'latest', 'Version latest is not major.minor.patch'],
+    ['a version without a recover install', { [OFFER_PATH]: { versions: [{ version: '0.3.1', installs: [{ method: 'update' }] }] } }, '0.3.1', '0.3.1 has no recover install.'],
+    ['a version without installs', { [OFFER_PATH]: { versions: [{ version: '0.3.1' }] } }, '0.3.1', `Failed to read the firmware offered at ${OFFER_PATH}`],
+    ['an install without a method', { [OFFER_PATH]: { versions: [{ version: '0.3.1', installs: [{ regions: [] }] }] } }, '0.3.1', `Failed to read the firmware offered at ${OFFER_PATH}`],
+    ['a region with an offset that is not a u32', { [OFFER_PATH]: { versions: [{ version: '0.3.1', installs: [{ method: 'recover', regions: [{ name: 'app', offset: '0x20000', length: 4, sha256: sha256('app!'), href: '/x' }] }] }] } }, '0.3.1', `Failed to read the firmware offered at ${OFFER_PATH}`],
+    ['a region that does not answer', { [OFFER_PATH]: offer }, '0.3.1', `Failed to fetch ${API}${OFFER_PATH}/0.3.1/regions/0x0: 404`],
+  ];
+
+  for (const [name, routes, version, message] of cases) {
+    const { sessions, update } = updateTarget('0.2.3', routes);
+    await assertRejects(update(version), (error) => error.message === message, `The update refuses ${name}`);
+    assert(sessions.length === 0, `Nothing is written for ${name}`);
+  }
+
+  const unreachable = updateTarget('0.2.3', {}, {
+    fetchImpl: async () => {
+      throw new TypeError('Failed to fetch');
+    },
+  });
+  await assertRejects(
+    unreachable.update('0.3.1'),
+    (error) => error.message === `Failed to fetch ${API}${OFFER_PATH}`,
+    'The update refuses an API it cannot reach',
+  );
+  assert(unreachable.sessions.length === 0, 'Nothing is written when the API cannot be reached');
+}
+
+// --- Versions a host cannot report are not listed ---
+{
+  const { target } = updateTarget('0.2.3', {
+    [OFFER_PATH]: { versions: ['0.3.0', 'latest', '0.3.1', '0.2.5', '1.0', '+0.3.2'].map((version) => ({ version, installs: [] })) },
+  });
+
+  assert((await target.availableFirmware()).join(',') === '+0.3.2,0.3.1,0.3.0,0.2.5', 'Offered versions are listed newest first, without names a host cannot report');
+  assert(await target.updateAvailable(), 'An update is available from a host below the newest offered version');
+
+  const current = updateTarget('0.3.97', { [OFFER_PATH]: { versions: [{ version: '0.3.1', installs: [] }] } });
+  assert(!(await current.target.updateAvailable()), 'No update is available to a host past every offered version');
+
+  const empty = updateTarget('0.2.3', { [OFFER_PATH]: { versions: [] } });
+  assert((await empty.target.availableFirmware()).length === 0, 'An empty offer lists nothing');
+  assert(!(await empty.target.updateAvailable()), 'An empty offer has no update');
 }
 
 console.log(`\nResults: ${passed} passed, ${failed} failed`);

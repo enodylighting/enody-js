@@ -93,7 +93,7 @@ export {
   cie1931Chromaticity,
 } from './optimize.js';
 export {
-  DEFAULT_FIRMWARE_BASE_URL,
+  DEFAULT_FIRMWARE_API_URL,
   UpdateTarget,
 } from './update.js';
 export { ESPFlasher } from './esp-flasher.js';
