@@ -85,5 +85,52 @@ function fakeRuntime(answer) {
   assert(!opened[1].closed && target.runtime === opened[1], 'Verify keeps the verified connection open');
 }
 
+function verifyTarget(answer) {
+  const port = fakePort();
+  return new UpdateTarget({
+    port,
+    serial: fakeSerial(port),
+    hostIdentifier: HOST,
+    runtimeFactory: async () => fakeRuntime(answer),
+  });
+}
+
+function verifyOnce(target, expectedVersion, logs = []) {
+  return target.verifyUpdatedHost({
+    expectedVersion,
+    timeoutMs: 0,
+    refreshIntervalMs: 0,
+    onLog: (line) => logs.push(line),
+  });
+}
+
+// --- Verify accepts only the version written ---
+{
+  const logs = [];
+  await verifyOnce(verifyTarget(async () => fakeHost('0.3.0')), '0.3.0', logs);
+  assert(
+    logs.includes(`Verified hostInfo for ${HOST} (version 0.3.0).`),
+    'Verify reports the host and the version it came back running',
+  );
+
+  await assertRejects(
+    verifyOnce(verifyTarget(async () => fakeHost('0.2.3')), '0.3.0'),
+    (error) => error.message === 'The host came back running 0.2.3, not 0.3.0.',
+    'Verify refuses a host that came back running another version',
+  );
+  await assertRejects(
+    verifyOnce(verifyTarget(async () => fakeHost('0.3.0', '89abcdef-0123-4567-89ab-cdef01234567')), '0.3.0'),
+    (error) => error.message === 'Timed out waiting for update verification.',
+    'Verify ignores another host on the port',
+  );
+  await assertRejects(
+    verifyOnce(verifyTarget(async () => {
+      throw new Error('Request timed out');
+    }), '0.3.0'),
+    (error) => error.message === 'Timed out waiting for update verification.',
+    'Verify times out when the host never answers',
+  );
+}
+
 console.log(`\nResults: ${passed} passed, ${failed} failed`);
 if (failed > 0) process.exit(1);

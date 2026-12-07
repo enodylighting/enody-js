@@ -7,7 +7,7 @@
  */
 
 import { Runtime, UsbEnvironment } from './device.js';
-import { compareVersions } from './message.js';
+import { Version, compareVersions } from './message.js';
 import {
   DEFAULT_FLASH_SIZE,
   DEFAULT_FLASH_BAUDRATE,
@@ -18,6 +18,8 @@ import {
 } from './esp-flasher.js';
 
 export const DEFAULT_FIRMWARE_BASE_URL = 'https://firmware.enody.lighting';
+const UPDATE_VERIFY_TIMEOUT = 30000;
+const UPDATE_VERIFY_DELAY = 3000;
 
 function joinUrl(baseUrl, ...parts) {
   const trimmed = String(baseUrl).replace(/\/+$/, '');
@@ -845,18 +847,17 @@ export class UpdateTarget {
       version,
       payloads: summarizePayloads(payloads),
     });
+    options.onLog?.(`Flashing ${payloads.length} payload(s) of ${version}...`);
     await this.flashPayloads(payloads, options);
     throwIfAborted(options.signal);
-
-    if (options.verify) {
-      await this.verifyUpdatedHost({
-        expectedVersion: version,
-        timeoutMs: options.timeoutMs,
-        intervalMs: options.intervalMs,
-        onLog: options.onLog,
-        signal: options.signal,
-      });
-    }
+    options.onLog?.(`Flash complete. Verifying ${version}...`);
+    await this.verifyUpdatedHost({
+      expectedVersion: version,
+      timeoutMs: options.timeoutMs,
+      intervalMs: options.intervalMs,
+      onLog: options.onLog,
+      signal: options.signal,
+    });
     throwIfAborted(options.signal);
     diagnosticLog(options.onLog, 'update-device:complete', { version });
   }
@@ -868,18 +869,21 @@ export class UpdateTarget {
       throw new Error('No serial port is associated with this update target');
     }
 
-    const deadline = Date.now() + (options.timeoutMs ?? 30000);
-    const intervalMs = options.intervalMs ?? 3000;
+    const expected = options.expectedVersion == null ? null : Version.parse(options.expectedVersion);
+    const timeoutMs = options.timeoutMs ?? UPDATE_VERIFY_TIMEOUT;
+    const intervalMs = options.intervalMs ?? UPDATE_VERIFY_DELAY;
+    const deadline = Date.now() + timeoutMs;
     let attempt = 0;
+    let running = null;
 
     diagnosticLog(options.onLog, 'verify:start', {
-      expectedVersion: options.expectedVersion,
-      timeoutMs: options.timeoutMs ?? 30000,
+      expectedVersion: expected?.toString() ?? null,
+      timeoutMs,
       intervalMs,
       port: summarizePort(this.port),
     });
 
-    while (Date.now() < deadline) {
+    for (;;) {
       throwIfAborted(options.signal);
       attempt += 1;
       let runtime = null;
@@ -901,15 +905,17 @@ export class UpdateTarget {
         const host = await runtime.host();
         throwIfAborted(options.signal);
         const sameIdentifier = host.identifier() === this.identifier();
-        const versionMatches = !options.expectedVersion
-          || host.version().toString() === String(options.expectedVersion);
+        const versionMatches = !expected || host.version().compare(expected) === 0;
+        if (sameIdentifier) {
+          running = host.version();
+        }
 
         diagnosticLog(options.onLog, 'verify:attempt:host', {
           attempt,
           hostIdentifier: host.identifier(),
           expectedIdentifier: this.identifier(),
           hostVersion: host.version().toString(),
-          expectedVersion: options.expectedVersion ?? null,
+          expectedVersion: expected?.toString() ?? null,
           sameIdentifier,
           versionMatches,
         });
@@ -917,6 +923,7 @@ export class UpdateTarget {
         if (sameIdentifier && versionMatches) {
           this.runtime = runtime;
           this.host = host;
+          options.onLog?.(`Verified hostInfo for ${host.identifier()} (version ${host.version()}).`);
           diagnosticLog(options.onLog, 'verify:complete', {
             attempt,
             hostIdentifier: host.identifier(),
@@ -934,13 +941,21 @@ export class UpdateTarget {
       }
 
       await runtime?.disconnect();
+      throwIfAborted(options.signal);
+      if (Date.now() >= deadline) {
+        break;
+      }
       await wait(intervalMs, options.signal);
     }
 
     diagnosticLog(options.onLog, 'verify:failed-timeout', {
       attempts: attempt,
-      timeoutMs: options.timeoutMs ?? 30000,
+      timeoutMs,
+      runningVersion: running?.toString() ?? null,
     });
-    throw new Error('Timed out waiting for update verification');
+    // A host that answers with another version still runs an image the write did not replace.
+    throw new Error(running && expected
+      ? `The host came back running ${running}, not ${expected}.`
+      : 'Timed out waiting for update verification.');
   }
 }
