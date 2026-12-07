@@ -193,7 +193,11 @@ if (version) {
 
 `recommendedFirmware()` is the newest offered version when it is newer than the host runs, and null otherwise. `availableFirmware()` lists every offered version, newest first, and `updateDevice()` writes any of them.
 
-The updater reads the versions `https://api.enody.lighting` offers each host and writes a version's `recover` install through the ROM bootloader. It downloads every region and checks its length and SHA-256 against the offer before it writes anything, then waits for the host to come back running that version. To use a stand-in for the API, such as a local proxy:
+The updater reads the versions `https://api.enody.lighting` offers each host and writes a version's `recover` install through the ROM bootloader. It downloads every region and checks its length and SHA-256 against the offer before it writes anything, then waits for the host to come back running that version.
+
+Firmware older than 0.3.0 keeps its settings in a layout only 0.3.0 migrates. A host below 0.3.0 asked for a later version takes 0.3.0 first and must come back running it before the version asked for is written; both are downloaded and checked before either is written. `updatePlan(version)` lists the versions `updateDevice(version)` writes, in order, and `onProgress(index, written, total)` counts their regions in that order.
+
+To use a stand-in for the API, such as a local proxy:
 
 ```js
 const [target] = await UpdateTarget.discover({

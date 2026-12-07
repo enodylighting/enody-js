@@ -248,7 +248,7 @@ function updateTarget(current, routes, options = {}) {
   });
   const update = (version, logs = [], progress = []) => target.updateDevice(version, {
     refreshIntervalMs: 0,
-    intervalMs: 0,
+    timeoutMs: 0,
     onLog: (line) => {
       logs.push(line);
       const flashing = /^Flashing \d+ payload\(s\) of (.+)\.\.\.$/.exec(line);
@@ -323,7 +323,7 @@ function flashed(sessions) {
   );
   assert(changed.sessions.length === 0, 'Nothing is written when a region fails its check');
 
-  const short = updateTarget('0.2.3', { ...routes, [`${OFFER_PATH}/0.3.1/regions/0x20000`]: 'app' });
+  const short = updateTarget('0.3.0', { ...routes, [`${OFFER_PATH}/0.3.1/regions/0x20000`]: 'app' });
   await assertRejects(
     short.update('0.3.1'),
     (error) => error.message === 'Region app size mismatch: expected 4 bytes, got 3',
@@ -390,12 +390,12 @@ function flashed(sessions) {
   ];
 
   for (const [name, routes, version, message] of cases) {
-    const { sessions, update } = updateTarget('0.2.3', routes);
+    const { sessions, update } = updateTarget('0.3.0', routes);
     await assertRejects(update(version), (error) => error.message === message, `The update refuses ${name}`);
     assert(sessions.length === 0, `Nothing is written for ${name}`);
   }
 
-  const unreachable = updateTarget('0.2.3', {}, {
+  const unreachable = updateTarget('0.3.0', {}, {
     fetchImpl: async () => {
       throw new TypeError('Failed to fetch');
     },
@@ -465,6 +465,82 @@ function offerOf(versions) {
     JSON.stringify(flashed(sessions)) === JSON.stringify([[[0x20000, 'app-0.3.0']]]),
     'An offered version older than the host runs is written when asked for',
   );
+}
+
+// --- A host below 0.3.0 goes through 0.3.0 first ---
+{
+  const planned = async (current, versions, selected) => {
+    try {
+      const plan = await updateTarget(current, offerOf(versions)).target.updatePlan(selected);
+      return plan.map(({ version }) => version).join(',');
+    } catch (error) {
+      return null;
+    }
+  };
+
+  const versions = ['0.3.1', '0.3.0', '0.2.5'];
+  assert(await planned('0.2.5', versions, '0.3.1') === '0.3.0,0.3.1', 'A host below 0.3.0 asked for a later version takes 0.3.0 first');
+  assert(await planned('0.2.5', versions, '0.3.0') === '0.3.0', 'A host below 0.3.0 asked for 0.3.0 takes it once');
+  assert(await planned('0.3.0', versions, '0.3.1') === '0.3.1', 'A host on 0.3.0 takes a later version directly');
+  assert(await planned('0.2.4', versions, '0.2.5') === '0.2.5', 'A host that stays below 0.3.0 takes the version directly');
+
+  const withoutMinimum = ['0.3.1', '0.2.5', 'latest'];
+  assert(await planned('0.2.5', withoutMinimum, '0.3.1') === null, 'A host below 0.3.0 takes nothing when 0.3.0 is not offered');
+  assert(await planned('0.3.0', withoutMinimum, '0.3.1') === '0.3.1', 'A host on 0.3.0 does not need 0.3.0 offered');
+  assert(await planned('0.3.0', withoutMinimum, 'latest') === null, 'A version a host cannot report is never planned');
+
+  const { api, sessions, update } = updateTarget('0.2.5', offerOf(withoutMinimum));
+  await assertRejects(
+    update('0.3.1'),
+    (error) => error.message === 'Firmware 0.2.5 needs 0.3.0 first, which is not offered.',
+    'The update says 0.3.0 is needed and not offered',
+  );
+  assert(sessions.length === 0 && api.requests.length === 1, 'Nothing is downloaded or written without 0.3.0');
+}
+
+// --- Both versions are downloaded and checked before either is written ---
+{
+  const logs = [];
+  const progress = [];
+  const { sessions, update } = updateTarget('0.2.3', offerOf(['0.3.1', '0.3.0']));
+  await update('0.3.1', logs, progress);
+
+  assert(
+    JSON.stringify(flashed(sessions)) === JSON.stringify([[[0x20000, 'app-0.3.0']], [[0x20000, 'app-0.3.1']]]),
+    '0.3.0 is written before the version asked for, each in its own session',
+  );
+  assert(
+    logs.filter((line) => /^(Firmware|Downloading firmware|Flashing|Verified)/.test(line)).join('|') === [
+      'Firmware 0.2.3 goes through 0.3.0 first, which moves its settings.',
+      'Downloading firmware version 0.3.0...',
+      'Downloading firmware version 0.3.1...',
+      'Flashing 1 payload(s) of 0.3.0...',
+      `Verified hostInfo for ${HOST} (version 0.3.0).`,
+      'Flashing 1 payload(s) of 0.3.1...',
+      `Verified hostInfo for ${HOST} (version 0.3.1).`,
+    ].join('|'),
+    'Both versions are downloaded first, and the second is written once the host runs 0.3.0',
+  );
+  assert(JSON.stringify(progress) === '[[0,9,9],[1,9,9]]', 'Progress counts the regions of both versions in turn');
+
+  const routes = offerOf(['0.3.1', '0.3.0']);
+  routes[`${OFFER_PATH}/0.3.1/regions/0x20000`] = 'app-0.3.?';
+  const changed = updateTarget('0.2.3', routes);
+  await assertRejects(changed.update('0.3.1'), (error) => error.message.startsWith('Region app SHA-256 mismatch'), 'A bad region of the version asked for is refused');
+  assert(changed.sessions.length === 0, 'Not even 0.3.0 is written when the version after it fails its check');
+}
+
+// --- A host that does not come back on 0.3.0 never gets the second write ---
+{
+  const { sessions, update } = updateTarget('0.2.3', offerOf(['0.3.1', '0.3.0']), {
+    runtimeFactory: async () => fakeRuntime(async () => fakeHost('0.2.3')),
+  });
+  await assertRejects(
+    update('0.3.1'),
+    (error) => error.message === 'The host came back running 0.2.3, not 0.3.0.',
+    'The update fails when the host does not come back on 0.3.0',
+  );
+  assert(flashed(sessions).length === 1, 'The version asked for is not written over a host that missed 0.3.0');
 }
 
 console.log(`\nResults: ${passed} passed, ${failed} failed`);

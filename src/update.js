@@ -7,6 +7,11 @@
  * region is downloaded and checked against the offer before anything is
  * written.
  *
+ * Firmware older than 0.3.0 keeps its settings in a layout only 0.3.0
+ * migrates. Updating such a host to a later version writes 0.3.0 first and
+ * waits for the host to come back running it, then writes the version asked
+ * for.
+ *
  * The browser SDK cannot enumerate USB serial numbers the way the native
  * SDKs do, so `macAddress()` returns `null`.
  */
@@ -26,6 +31,7 @@ export const DEFAULT_FIRMWARE_API_URL = 'https://api.enody.lighting';
 const UPDATE_VERIFY_TIMEOUT = 30000;
 const UPDATE_VERIFY_DELAY = 3000;
 const VERSION_PART = /^\+?[0-9]+$/;
+const FIRMWARE_VERSION_MIN = new Version(0, 3, 0);
 
 function parseFirmwareVersion(text) {
   const parts = String(text).split('.');
@@ -53,6 +59,25 @@ function offeredVersion(entry) {
     throw new Error(`Version ${entry.version} is not major.minor.patch`);
   }
   return version;
+}
+
+/**
+ * The offered versions to write in turn to take a host running `current` to
+ * `selected`, each with the version the host then reports. Firmware older than
+ * FIRMWARE_VERSION_MIN keeps its settings where only that version moves them
+ * from, so such a host asked for a later version takes it first.
+ */
+function installPlan(current, versions, selected) {
+  const target = offeredVersion(selected);
+  if (current.compare(FIRMWARE_VERSION_MIN) >= 0 || target.compare(FIRMWARE_VERSION_MIN) <= 0) {
+    return [{ version: target, entry: selected }];
+  }
+
+  const bridge = versions.find((entry) => parseFirmwareVersion(entry.version)?.compare(FIRMWARE_VERSION_MIN) === 0);
+  if (!bridge) {
+    throw new Error(`Firmware ${current} needs ${FIRMWARE_VERSION_MIN} first, which is not offered.`);
+  }
+  return [{ version: FIRMWARE_VERSION_MIN, entry: bridge }, { version: target, entry: selected }];
 }
 
 function newestFirst(versions) {
@@ -482,6 +507,27 @@ export class UpdateTarget {
     return (await this.recommendedFirmware()) !== null;
   }
 
+  /**
+   * The offered versions `updateDevice(version)` writes in turn, as
+   * `{ version, regions }`: a host below 0.3.0 asked for a later version takes
+   * 0.3.0 first.
+   */
+  async updatePlan(version) {
+    return (await this._plan(version)).map(({ entry }) => entry);
+  }
+
+  async _plan(version) {
+    const versions = await this.firmwareVersions();
+    const selected = versions.find((entry) => entry.version === version);
+    if (!selected) {
+      throw new Error(`Version ${version} not found`);
+    }
+
+    const plan = installPlan(runningVersion(this.version()), versions, selected);
+    plan.forEach(({ entry }) => recoverRegions(entry));
+    return plan;
+  }
+
   async _get(href, accept, signal = null) {
     const url = resolveHref(href, this.apiUrl);
     let response;
@@ -904,9 +950,12 @@ export class UpdateTarget {
   }
 
   /**
-   * Downloads the offered `version`'s `recover` install, checks every region
-   * against the offer, writes it, and waits for the host to come back running
-   * it.
+   * Writes the offered `version`'s `recover` install and waits for the host to
+   * come back running it. A host below 0.3.0 asked for a later version takes
+   * 0.3.0 first, and must come back running that too. Every region of every
+   * version written is downloaded and checked against the offer before
+   * anything is written. `onProgress(index, written, total)` counts the
+   * regions of the versions `updatePlan(version)` lists, in order.
    */
   async updateDevice(version, options = {}) {
     throwIfAborted(options.signal);
@@ -917,37 +966,49 @@ export class UpdateTarget {
       hostIdentifier: this.identifier(),
       port: summarizePort(this.port),
     });
-    const selected = (await this.firmwareVersions()).find((entry) => entry.version === version);
-    if (!selected) {
-      throw new Error(`Version ${version} not found`);
+    const plan = await this._plan(version);
+    if (plan.length > 1) {
+      const current = runningVersion(this.version());
+      options.onLog?.(`Firmware ${current} goes through ${FIRMWARE_VERSION_MIN} first, which moves its settings.`);
     }
-    const release = offeredVersion(selected);
-    const regions = recoverRegions(selected);
 
-    options.onLog?.(`Downloading firmware version ${release}...`);
-    const payloads = [];
-    for (const region of regions) {
-      options.onLog?.(`  Downloading ${region.name} (${region.length} bytes at offset 0x${region.offset.toString(16)})...`);
-      payloads.push({ address: region.offset, data: await this._downloadRegion(region, options.signal) });
+    const releases = [];
+    for (const { version: release, entry } of plan) {
+      options.onLog?.(`Downloading firmware version ${release}...`);
+      const payloads = [];
+      for (const region of entry.regions) {
+        options.onLog?.(`  Downloading ${region.name} (${region.length} bytes at offset 0x${region.offset.toString(16)})...`);
+        payloads.push({ address: region.offset, data: await this._downloadRegion(region, options.signal) });
+      }
+      releases.push({ version: release, payloads });
     }
     throwIfAborted(options.signal);
     diagnosticLog(options.onLog, 'update-device:payloads-downloaded', {
       version,
-      payloads: summarizePayloads(payloads),
+      payloads: summarizePayloads(releases.flatMap(({ payloads }) => payloads)),
     });
 
-    options.onLog?.(`Flashing ${payloads.length} payload(s) of ${release}...`);
-    await this.flashPayloads(payloads, options);
-    throwIfAborted(options.signal);
-    options.onLog?.(`Flash complete. Verifying ${release}...`);
-    await this.verifyUpdatedHost({
-      expectedVersion: release,
-      timeoutMs: options.timeoutMs,
-      intervalMs: options.intervalMs,
-      onLog: options.onLog,
-      signal: options.signal,
-    });
-    throwIfAborted(options.signal);
+    let regionsWritten = 0;
+    for (const [index, { version: release, payloads }] of releases.entries()) {
+      const firstRegion = regionsWritten;
+      diagnosticLog(options.onLog, 'install:start', { version: release.toString(), index, count: releases.length });
+      options.onLog?.(`Flashing ${payloads.length} payload(s) of ${release}...`);
+      await this.flashPayloads(payloads, {
+        ...options,
+        onProgress: (region, written, total) => options.onProgress?.(firstRegion + region, written, total),
+      });
+      regionsWritten += payloads.length;
+      throwIfAborted(options.signal);
+      options.onLog?.(`Flash complete. Verifying ${release}...`);
+      await this.verifyUpdatedHost({
+        expectedVersion: release,
+        timeoutMs: options.timeoutMs,
+        intervalMs: options.intervalMs,
+        onLog: options.onLog,
+        signal: options.signal,
+      });
+      throwIfAborted(options.signal);
+    }
     diagnosticLog(options.onLog, 'update-device:complete', { version });
   }
 
