@@ -95,6 +95,13 @@ export class NodeSerialPortAdapter {
     };
   }
 
+  getInfo() {
+    return {
+      usbVendorId: normalizeUsbNumber(this.info.vendorId),
+      usbProductId: normalizeUsbNumber(this.info.productId),
+    };
+  }
+
   async open(options) {
     if (this._port?.isOpen) {
       return;

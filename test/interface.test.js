@@ -397,6 +397,14 @@ function spectralMeasurementsFromJson(spectralDataJson) {
   );
 }
 
+// --- Node adapter reports a port's USB IDs as WebSerial does ---
+{
+  const adapter = new NodeSerialPortAdapter({ path: '/dev/cu.test', vendorId: '303a', productId: '1001' });
+  const info = adapter.getInfo();
+  assert(info.usbVendorId === 0x303a && info.usbProductId === 0x1001, 'Node adapter reports USB vendor and product IDs');
+  assert(new Transport(adapter).getPid() === 0x1001, 'esptool-js sees a USB Serial/JTAG port on Node');
+}
+
 // --- Node adapter walks esptool's USB-JTAG reset as WebSerial does ---
 {
   const lines = [];
